@@ -2,6 +2,13 @@ use anyhow::{Context, Result};
 use enigo::{Direction, Enigo, Keyboard, Key, Settings};
 use std::time::Duration;
 
+/// Одно действие при вставке: текст, нажатие клавиши или пауза.
+pub enum Action {
+    Text(String),
+    Key(Key),
+    Delay(Duration),
+}
+
 /// Ввод текста в активное окно приложения.
 ///
 /// Основной способ — прямая печать через `enigo` (KEYEVENTF_UNICODE, поэтому
@@ -89,6 +96,26 @@ impl TextInjector {
         self.enigo
             .key(key, Direction::Click)
             .with_context(|| "не удалось отправить нажатие клавиши")?;
+        Ok(())
+    }
+
+    /// Отправляет одиночное нажатие клавиши (Backspace, Enter и т.п.).
+    pub fn press_key(&mut self, key: Key) -> Result<()> {
+        self.tap(key)?;
+        self.sleep_if_needed();
+        Ok(())
+    }
+
+    /// Выполняет последовательность действий: текст печатается, клавиши
+    /// нажимаются, паузы выдерживаются — по порядку.
+    pub fn execute(&mut self, actions: &[Action]) -> Result<()> {
+        for action in actions {
+            match action {
+                Action::Text(text) => self.insert(text)?,
+                Action::Key(key) => self.press_key(*key)?,
+                Action::Delay(duration) => std::thread::sleep(*duration),
+            }
+        }
         Ok(())
     }
 

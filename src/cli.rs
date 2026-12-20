@@ -67,4 +67,27 @@ pub enum Command {
     },
     /// Список профилей конфигурации
     Profiles,
+    /// Выгрузить конфигурацию в файл (для переноса и резервных копий)
+    Export {
+        /// Путь к файлу конфигурации
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Имя профиля (config-<name>.json рядом с основным конфигом)
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Файл назначения
+        #[arg(long, short, value_name = "FILE")]
+        to: PathBuf,
+    },
+    /// Загрузить конфигурацию из файла
+    Import {
+        /// Файл с конфигурацией
+        file: PathBuf,
+        /// Путь к файлу конфигурации назначения
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Имя профиля назначения (config-<name>.json рядом с основным конфигом)
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
 }

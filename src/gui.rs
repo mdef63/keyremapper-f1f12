@@ -5,7 +5,7 @@
 
 use eframe::egui;
 
-use crate::config::{Config, KeyId, Remapping, Settings, TargetProcess};
+use crate::config::{Config, Hotstring, KeyId, MAX_DELAY_MS, Remapping, Settings, Step, StepKey, TargetProcess, Theme};
 use crate::{datetime, special_chars};
 
 /// Тип действия, выбранное в редакторе. Отделяется от `Remapping`,
@@ -16,10 +16,17 @@ enum ActionType {
     Text,
     SpecialChar,
     DateTime,
+    Sequence,
 }
 
 impl ActionType {
-    const ALL: [ActionType; 4] = [ActionType::None, ActionType::Text, ActionType::SpecialChar, ActionType::DateTime];
+    const ALL: [ActionType; 5] = [
+        ActionType::None,
+        ActionType::Text,
+        ActionType::SpecialChar,
+        ActionType::DateTime,
+        ActionType::Sequence,
+    ];
 
     fn title(self) -> &'static str {
         match self {
@@ -27,6 +34,7 @@ impl ActionType {
             ActionType::Text => "Текст",
             ActionType::SpecialChar => "Спецсимвол",
             ActionType::DateTime => "Дата/время",
+            ActionType::Sequence => "Последовательность",
         }
     }
 
@@ -35,7 +43,134 @@ impl ActionType {
             Some(Remapping::Text { .. }) => ActionType::Text,
             Some(Remapping::SpecialChar { .. }) => ActionType::SpecialChar,
             Some(Remapping::DateTime { .. }) => ActionType::DateTime,
+            Some(Remapping::Sequence { .. }) => ActionType::Sequence,
             None => ActionType::None,
+        }
+    }
+}
+
+/// Тип шага последовательности в редакторе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    Text,
+    SpecialChar,
+    DateTime,
+    Tab,
+    Enter,
+    Delay,
+}
+
+impl StepKind {
+    const ALL: [StepKind; 6] = [
+        StepKind::Text,
+        StepKind::SpecialChar,
+        StepKind::DateTime,
+        StepKind::Tab,
+        StepKind::Enter,
+        StepKind::Delay,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            StepKind::Text => "Текст",
+            StepKind::SpecialChar => "Спецсимвол",
+            StepKind::DateTime => "Дата/время",
+            StepKind::Tab => "Клавиша Tab",
+            StepKind::Enter => "Клавиша Enter",
+            StepKind::Delay => "Пауза",
+        }
+    }
+}
+
+/// Промежуточное состояние одного шага последовательности.
+#[derive(Debug, Clone)]
+struct StepDraft {
+    kind: StepKind,
+    text: String,
+    special_value: String,
+    datetime_format: String,
+    delay_ms: u64,
+}
+
+impl StepDraft {
+    fn new() -> Self {
+        Self {
+            kind: StepKind::Text,
+            text: String::new(),
+            special_value: String::new(),
+            datetime_format: KeyDraft::default_datetime_format().to_string(),
+            delay_ms: 50,
+        }
+    }
+
+    fn from_step(step: &Step) -> Self {
+        let mut draft = Self::new();
+        match step {
+            Step::Text { value } => {
+                draft.kind = StepKind::Text;
+                draft.text = value.clone();
+            }
+            Step::SpecialChar { value } => {
+                draft.kind = StepKind::SpecialChar;
+                draft.special_value = value.clone();
+            }
+            Step::DateTime { format } => {
+                draft.kind = StepKind::DateTime;
+                draft.datetime_format = format.clone();
+            }
+            Step::Key { key } => {
+                draft.kind = match key {
+                    StepKey::Tab => StepKind::Tab,
+                    StepKey::Enter => StepKind::Enter,
+                };
+            }
+            Step::Delay { ms } => {
+                draft.kind = StepKind::Delay;
+                draft.delay_ms = *ms;
+            }
+        }
+        draft
+    }
+
+    /// Заполнен ли шаг так, что его можно сохранить.
+    fn is_filled(&self) -> bool {
+        match self.kind {
+            StepKind::Text => !self.text.trim().is_empty(),
+            StepKind::SpecialChar => !self.special_value.trim().is_empty(),
+            StepKind::DateTime => !self.datetime_format.trim().is_empty(),
+            StepKind::Tab | StepKind::Enter => true,
+            StepKind::Delay => self.delay_ms > 0,
+        }
+    }
+
+    fn to_step(&self) -> Option<Step> {
+        match self.kind {
+            StepKind::Text if self.is_filled() => Some(Step::Text { value: self.text.clone() }),
+            StepKind::SpecialChar if self.is_filled() => {
+                Some(Step::SpecialChar { value: self.special_value.clone() })
+            }
+            StepKind::DateTime if self.is_filled() => {
+                Some(Step::DateTime { format: self.datetime_format.clone() })
+            }
+            StepKind::Tab => Some(Step::Key { key: StepKey::Tab }),
+            StepKind::Enter => Some(Step::Key { key: StepKey::Enter }),
+            StepKind::Delay if self.is_filled() => Some(Step::Delay { ms: self.delay_ms }),
+            _ => None,
+        }
+    }
+
+    /// Строка предпросмотра шага.
+    fn preview(&self) -> Option<String> {
+        match self.kind {
+            StepKind::Text if self.is_filled() => Some(self.text.clone()),
+            StepKind::SpecialChar if self.is_filled() => Some(self.special_value.clone()),
+            StepKind::DateTime if self.is_filled() => {
+                datetime::format_now(&self.datetime_format).ok()
+            }
+            StepKind::Tab => Some("[Tab]".to_string()),
+            StepKind::Enter => Some("[Enter]".to_string()),
+            StepKind::Delay if self.is_filled() => Some(format!("пауза {} мс", self.delay_ms)),
+            _ => None,
         }
     }
 }
@@ -51,6 +186,7 @@ struct KeyDraft {
     special_value: String,
     special_index: usize,
     datetime_format: String,
+    steps: Vec<StepDraft>,
 }
 
 impl KeyDraft {
@@ -61,6 +197,7 @@ impl KeyDraft {
             special_value: String::new(),
             special_index: 0,
             datetime_format: String::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -87,6 +224,9 @@ impl KeyDraft {
                     .unwrap_or(0);
             }
             Some(Remapping::DateTime { format }) => draft.datetime_format = format.clone(),
+            Some(Remapping::Sequence { steps }) => {
+                draft.steps = steps.iter().map(StepDraft::from_step).collect();
+            }
             None => {}
         }
 
@@ -108,6 +248,8 @@ impl KeyDraft {
             self.action_type = ActionType::SpecialChar;
         } else if !self.datetime_format.trim().is_empty() {
             self.action_type = ActionType::DateTime;
+        } else if self.steps.iter().any(StepDraft::is_filled) {
+            self.action_type = ActionType::Sequence;
         }
     }
 
@@ -141,6 +283,14 @@ impl KeyDraft {
                     Some(Remapping::DateTime {
                         format: self.datetime_format.clone(),
                     })
+                }
+            }
+            ActionType::Sequence => {
+                let steps: Vec<Step> = self.steps.iter().filter_map(StepDraft::to_step).collect();
+                if steps.is_empty() {
+                    None
+                } else {
+                    Some(Remapping::Sequence { steps })
                 }
             }
         }
@@ -194,6 +344,11 @@ impl AppState {
     }
 
     fn save(&mut self, path: &std::path::Path) {
+        // Полностью пустые строки автозамены молча отбрасываем,
+        // а недополненные (триггер без текста или наоборот) отдаём на валидацию.
+        self.config.hotstrings.retain(|hotstring| {
+            !hotstring.trigger.trim().is_empty() || !hotstring.value.trim().is_empty()
+        });
         match self.config.validate().and_then(|()| Config::save_atomic(path, &self.config)) {
             Ok(()) => self.status = Some((true, "Конфигурация сохранена".to_string())),
             Err(err) => self.status = Some((false, format!("Не сохранено: {err:#}"))),
@@ -203,6 +358,7 @@ impl AppState {
 
 /// Запускает GUI-окно настройки.
 pub fn run(config: Config, config_path: std::path::PathBuf) -> eframe::Result<()> {
+    let theme = config.settings.theme;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 680.0])
@@ -214,7 +370,12 @@ pub fn run(config: Config, config_path: std::path::PathBuf) -> eframe::Result<()
     eframe::run_native(
         "KeyRemapper",
         options,
-        Box::new(move |_cc| Box::new(GuiApp::new(config, config_path.clone()))),
+        Box::new(move |cc| {
+            if crate::theme::resolve(theme) == Some(true) {
+                cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            }
+            Box::new(GuiApp::new(config, config_path.clone()))
+        }),
     )
 }
 
@@ -230,6 +391,71 @@ impl GuiApp {
             state: AppState::new(config),
         }
     }
+
+    /// Выгружает текущую конфигурацию (без полностью пустых строк автозамены) в файл.
+    fn export_current(&mut self) {
+        self.state.config.hotstrings.retain(|hotstring| {
+            !hotstring.trigger.trim().is_empty() || !hotstring.value.trim().is_empty()
+        });
+        if let Err(err) = self.state.config.validate() {
+            self.state.status = Some((false, format!("Не выгружено: {err:#}")));
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("config.json")
+            .add_filter("Конфигурация KeyRemapper", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        match Config::save_atomic(&path, &self.state.config) {
+            Ok(()) => {
+                self.state
+                    .status = Some((true, format!("Выгружено в: {}", path.display())));
+            }
+            Err(err) => {
+                self.state
+                    .status = Some((false, format!("Не выгружено: {err:#}")));
+            }
+        }
+    }
+
+    /// Импортирует конфигурацию из выбранного файла, заменяя текущую.
+    fn import_from_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Конфигурация KeyRemapper", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.state
+                    .status = Some((false, format!("Не импортировано: {err}")));
+                return;
+            }
+        };
+        let raw = raw.trim_start_matches('\u{FEFF}');
+        let parsed = match serde_json::from_str::<Config>(raw) {
+            Ok(config) => config,
+            Err(err) => {
+                self.state
+                    .status = Some((false, format!("Не импортировано: {err}")));
+                return;
+            }
+        };
+        if let Err(err) = parsed.validate() {
+            self.state
+                .status = Some((false, format!("Не импортировано: {err:#}")));
+            return;
+        }
+        self.state.config = parsed;
+        self.state.drafts = vec![None; KeyId::ALL.len()];
+        self.state.selected_key = None;
+        self.state
+            .status = Some((true, format!("Импортировано: {}", path.display())));
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -243,6 +469,12 @@ impl eframe::App for GuiApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Закрыть").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Экспорт…").clicked() {
+                        self.export_current();
+                    }
+                    if ui.button("Импорт…").clicked() {
+                        self.import_from_dialog();
                     }
                     if ui.button("Сохранить").clicked() {
                         let path = self.config_path.clone();
@@ -334,6 +566,21 @@ impl eframe::App for GuiApp {
                     ui.checkbox(&mut self.state.config.settings.exclude_own_process, "Игнорировать своё окно");
 
                     ui.add_space(4.0);
+                    egui::ComboBox::from_id_source("theme")
+                        .width(170.0)
+                        .selected_text(self.state.config.settings.theme.title())
+                        .show_ui(ui, |ui| {
+                            for theme in Theme::ALL {
+                                ui.selectable_value(
+                                    &mut self.state.config.settings.theme,
+                                    theme,
+                                    theme.title(),
+                                );
+                            }
+                        });
+                    ui.small("Тема оформления окна настройки (применится после перезапуска)");
+
+                    ui.add_space(4.0);
                     let mut delay = self.state.config.settings.typing_delay_ms as i64;
                     if ui
                         .add(egui::DragValue::new(&mut delay).speed(1).suffix(" мс"))
@@ -342,6 +589,29 @@ impl eframe::App for GuiApp {
                         self.state.config.settings.typing_delay_ms = delay.clamp(0, 500) as u64;
                     }
                     ui.small("Задержка печати (0 = без задержки)");
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label("Подстановки %DATE% и %TIME%:");
+                    let mut date_format = self.state.config.settings.date_format.clone();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut date_format).hint_text("%d.%m.%Y"))
+                        .changed()
+                    {
+                        self.state.config.settings.date_format = date_format;
+                    }
+                    let mut time_format = self.state.config.settings.time_format.clone();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut time_format).hint_text("%H:%M"))
+                        .changed()
+                    {
+                        self.state.config.settings.time_format = time_format;
+                    }
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        "В текстах и автозамене: %DATE% — дата, %TIME% — время, %CLIPBOARD% — буфер обмена, %% — знак %.",
+                    );
                 });
 
                 self.state.selected_key = selection;
@@ -368,6 +638,10 @@ impl eframe::App for GuiApp {
                 ui.separator();
                 ui.add_space(8.0);
                 self.draw_target_processes(ui);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
+                self.draw_hotstrings(ui);
             });
         });
 
@@ -414,6 +688,7 @@ impl GuiApp {
                     draft.action_type = ActionType::None;
                     draft.text.clear();
                     draft.special_value.clear();
+                    draft.steps.clear();
                     remove_after = true;
                 }
             });
@@ -434,6 +709,10 @@ impl GuiApp {
                     } else {
                         format!("Строк: {lines}, символов: {chars}")
                     });
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        "Можно использовать подстановки: %DATE%, %TIME%, %CLIPBOARD%.",
+                    );
                     if !draft.text.trim().is_empty() {
                         preview = Some(draft.text.clone());
                     }
@@ -506,6 +785,122 @@ impl GuiApp {
                         Err(err) => {
                             ui.colored_label(egui::Color32::LIGHT_RED, format!("Неверный формат: {err}"));
                         }
+                    }
+                }
+                ActionType::Sequence => {
+                    ui.label("Действия выполняются по порядку при нажатии клавиши:");
+                    let mut remove_index: Option<usize> = None;
+                    let mut add_step = false;
+
+                    for (index, step) in draft.steps.iter_mut().enumerate() {
+                        ui.push_id(index, |ui| {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_source(format!("step_kind_{index}"))
+                                        .selected_text(step.kind.title())
+                                        .show_ui(ui, |ui| {
+                                            for kind in StepKind::ALL {
+                                                if ui
+                                                    .selectable_value(&mut step.kind, kind, kind.title())
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("Удалить").clicked() {
+                                                remove_index = Some(index);
+                                            }
+                                        },
+                                    );
+                                });
+
+                                match step.kind {
+                                    StepKind::Text => {
+                                        if ui.text_edit_multiline(&mut step.text).changed() {
+                                            changed = true;
+                                        }
+                                    }
+                                    StepKind::SpecialChar => {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut step.special_value)
+                                                    .hint_text("символ, например —"),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                    StepKind::DateTime => {
+                                        let mut format = step.datetime_format.clone();
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut format)
+                                                    .hint_text("%d.%m.%Y %H:%M"),
+                                            )
+                                            .changed()
+                                        {
+                                            step.datetime_format = format;
+                                            changed = true;
+                                        }
+                                        if !step.datetime_format.trim().is_empty() {
+                                            match datetime::format_now(&step.datetime_format) {
+                                                Ok(value) => {
+                                                    ui.colored_label(
+                                                        egui::Color32::LIGHT_BLUE,
+                                                        format!("Пример: {value}"),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    ui.colored_label(
+                                                        egui::Color32::LIGHT_RED,
+                                                        format!("Неверный формат: {err}"),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    StepKind::Tab | StepKind::Enter => {
+                                        ui.colored_label(
+                                            egui::Color32::GRAY,
+                                            "Клавиша нажимается без ввода текста.",
+                                        );
+                                    }
+                                    StepKind::Delay => {
+                                        let mut ms = step.delay_ms as i64;
+                                        if ui
+                                            .add(egui::DragValue::new(&mut ms).speed(10).suffix(" мс"))
+                                            .changed()
+                                        {
+                                            step.delay_ms = ms.clamp(0, MAX_DELAY_MS as i64) as u64;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    if ui.button("Добавить шаг").clicked() {
+                        add_step = true;
+                    }
+                    if let Some(index) = remove_index {
+                        draft.steps.remove(index);
+                        changed = true;
+                    }
+                    if add_step {
+                        draft.steps.push(StepDraft::new());
+                        changed = true;
+                    }
+
+                    let parts: Vec<String> = draft.steps.iter().filter_map(StepDraft::preview).collect();
+                    if !parts.is_empty() {
+                        preview = Some(parts.join("  →  "));
                     }
                 }
             }
@@ -605,6 +1000,81 @@ impl GuiApp {
             "Имя процесса ищется без учёта регистра. Заголовок — регулярное выражение. Оба поля можно не заполнять.",
         );
     }
+
+    fn draw_hotstrings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Автозамена при наборе");
+        ui.colored_label(
+            egui::Color32::GRAY,
+            "Напечатали триггер и разделитель (пробел, знак препинания, Enter) — триггер заменяется текстом.",
+        );
+        ui.add_space(6.0);
+
+        let mut remove_index: Option<usize> = None;
+        let mut edits: Vec<(usize, String, String)> = Vec::new();
+
+        for (index, hotstring) in self.state.config.hotstrings.iter().enumerate() {
+            let mut trigger = hotstring.trigger.clone();
+            let mut value = hotstring.value.clone();
+
+            ui.push_id(index, |ui| {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        let trigger_view = if trigger.trim().is_empty() {
+                            "новый триггер".to_string()
+                        } else {
+                            trigger.clone()
+                        };
+                        ui.label(format!("{}. {trigger_view}", index + 1));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Удалить").clicked() {
+                                remove_index = Some(index);
+                            }
+                        });
+                    });
+
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut trigger).hint_text(";договор"))
+                        .changed()
+                    {
+                        edits.push((index, trigger.clone(), value.clone()));
+                    }
+
+                    if ui
+                        .add(egui::TextEdit::multiline(&mut value).hint_text("Текст, который вставится"))
+                        .changed()
+                    {
+                        edits.push((index, trigger.clone(), value.clone()));
+                    }
+                });
+            });
+        }
+
+        for (index, trigger, value) in edits {
+            let Some(hotstring) = self.state.config.hotstrings.get_mut(index) else {
+                continue;
+            };
+            hotstring.trigger = trigger;
+            hotstring.value = value;
+        }
+
+        if let Some(index) = remove_index {
+            self.state.config.hotstrings.remove(index);
+        }
+
+        ui.add_space(6.0);
+        if ui.button("Добавить строку автозамены").clicked() {
+            self.state
+                .config
+                .hotstrings
+                .push(Hotstring { trigger: String::new(), value: String::new() });
+        }
+
+        ui.add_space(4.0);
+        ui.colored_label(
+            egui::Color32::GRAY,
+            "Триггер — без пробелов, регистр не учитывается. Начинайте со спецсимвола (;договор), чтобы замены не срабатывали внутри обычных слов. Разделитель повторится после вставленного текста.",
+        );
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -617,6 +1087,7 @@ mod tests {
             special_value: String::new(),
             special_index: 0,
             datetime_format: "%Y".to_string(),
+            steps: Vec::new(),
         }
     }
 
@@ -747,6 +1218,86 @@ mod tests {
             })
         );
         assert!(!state.config.remappings.contains_key(&KeyId::F2));
+    }
+
+    #[test]
+    fn sequence_draft_builds_remapping() {
+        let mut draft = KeyDraft::new();
+        draft.action_type = ActionType::Sequence;
+
+        // Пустая последовательность не сохраняется.
+        assert_eq!(draft.to_remapping(), None);
+
+        draft.steps.push(StepDraft {
+            kind: StepKind::Text,
+            text: "Иван".to_string(),
+            special_value: String::new(),
+            datetime_format: String::new(),
+            delay_ms: 0,
+        });
+        draft.steps.push(StepDraft {
+            kind: StepKind::Tab,
+            text: String::new(),
+            special_value: String::new(),
+            datetime_format: String::new(),
+            delay_ms: 0,
+        });
+
+        match draft.to_remapping() {
+            Some(Remapping::Sequence { steps }) => {
+                assert_eq!(steps.len(), 2);
+                assert_eq!(steps[0], Step::Text { value: "Иван".to_string() });
+                assert_eq!(steps[1], Step::Key { key: StepKey::Tab });
+            }
+            other => panic!("ожидалась последовательность: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequence_roundtrip_from_remapping() {
+        let remapping = Remapping::Sequence {
+            steps: vec![
+                Step::Text { value: "Отчёт".to_string() },
+                Step::Key { key: StepKey::Enter },
+                Step::Delay { ms: 100 },
+            ],
+        };
+        let draft = KeyDraft::from_remapping(Some(&remapping));
+        assert_eq!(draft.action_type, ActionType::Sequence);
+        assert_eq!(draft.steps.len(), 3);
+        assert_eq!(draft.to_remapping(), Some(remapping));
+    }
+
+    #[test]
+    fn normalize_infers_sequence_from_filled_steps() {
+        let mut draft = KeyDraft::new();
+        draft.steps.push(StepDraft {
+            kind: StepKind::Enter,
+            text: String::new(),
+            special_value: String::new(),
+            datetime_format: String::new(),
+            delay_ms: 0,
+        });
+        draft.normalize();
+        assert_eq!(draft.action_type, ActionType::Sequence);
+        assert!(draft.to_remapping().is_some());
+    }
+
+    #[test]
+    fn empty_hotstring_rows_are_dropped_on_save() {
+        let dir = std::env::temp_dir().join("keyremapper-gui-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("hotstrings.json");
+
+        let mut state = AppState::new(Config::default());
+        state.config.hotstrings.push(Hotstring { trigger: String::new(), value: String::new() });
+        state.config.hotstrings.push(Hotstring { trigger: ";д".to_string(), value: "договор".to_string() });
+        state.save(&path);
+
+        assert!(state.status.as_ref().is_some_and(|(ok, _)| *ok));
+        let saved = Config::load(&path).expect("конфиг должен загружаться");
+        assert_eq!(saved.hotstrings.len(), 1);
+        assert_eq!(saved.hotstrings[0].trigger, ";д");
     }
 
     #[test]

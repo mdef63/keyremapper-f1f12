@@ -1,20 +1,65 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 #[cfg(not(windows))]
 use rdev::{Event, EventType, Key};
 
-use crate::config::{Config, KeyId, LoadOutcome, Remapping};
+use crate::config::{Config, KeyId, LoadOutcome, Remapping, Step, StepKey};
 use crate::console;
 use crate::datetime;
-use crate::input::TextInjector;
-use crate::matcher;
+use crate::hotstring::HotstringDecision;
+use crate::input::{Action, TextInjector};
 use crate::process_info::ForegroundProvider;
 
 const WATCH_INTERVAL: Duration = Duration::from_millis(700);
+
+/// Виртуальные коды клавиш VK_F1..VK_F12.
+const VK_F1: u32 = 0x70;
+const VK_F12: u32 = 0x7B;
+
+/// Событие нажатия клавиши, доставляемое обработчику хука.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawKeyDown {
+    pub vk: u32,
+    pub scan: u32,
+}
+
+/// Решение обработчика по нажатию клавиши.
+pub enum RawDecision {
+    /// Пропустить клавишу в активное окно.
+    Pass,
+    /// Подавить нажатие и обработать клавишу как переназначенную.
+    Key(KeyId),
+    /// Автозамена: удалить `backspaces` набранных символов и вставить `text`.
+    Expand {
+        backspaces: usize,
+        text: String,
+        send_enter: bool,
+    },
+}
+
+/// Событие рабочего потока обработки.
+pub enum HookEvent {
+    /// Нажата клавиша F1-F12 с назначением.
+    Key(KeyId),
+    /// Сработала автозамена: стереть триггер и вставить текст.
+    Hotstring {
+        backspaces: usize,
+        text: String,
+        send_enter: bool,
+    },
+}
+
+/// Сопоставляет виртуальный код клавиши с [`KeyId`].
+fn vk_to_key_id(vk: u32) -> Option<KeyId> {
+    if vk < VK_F1 || vk > VK_F12 {
+        return None;
+    }
+    KeyId::from_index((vk - VK_F1) as usize)
+}
 
 /// Запускает глобальный перехват клавиш и обрабатывает нажатия до выхода.
 ///
@@ -40,15 +85,16 @@ pub fn run(
         log::info!("слежение за изменениями файла конфигурации включено");
     }
 
-    let (sender, receiver) = mpsc::channel::<KeyId>();
+    let (sender, receiver) = mpsc::channel::<HookEvent>();
     spawn_worker(Arc::clone(&shared), receiver, Arc::clone(&provider));
 
     if !minimized {
         console::print_line("");
         console::print_line("Перехват клавиш F1-F12 запущен.");
         console::print_line("Ctrl+Shift+F12 — включить/выключить перехват.");
+        console::print_line("Значок в трее: правый клик — меню, двойной клик — переключить перехват.");
         console::print_line("Ctrl+C игнорируется — программа продолжает работать.");
-        console::print_line("Для выхода закройте окно или завершите процесс извне.");
+        console::print_line("Для выхода используйте меню значка в трее или завершите процесс извне.");
         console::print_line(&format!(
             "Журнал: {}",
             crate::config::default_log_path().display()
@@ -60,18 +106,22 @@ pub fn run(
     );
 
     // Состояние перехвата: переключается горячей клавишей Ctrl+Shift+F12
-    // прямо в колбэке хука. На не-Windows платформах не используется.
+    // в колбэке хука и значком в трее. На не-Windows платформах не используется.
     let intercept_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     // На Windows перехватывает собственный low-level hook: он не только
     // наблюдает нажатие, но и подавляет его, чтобы активное окно не сработало
-    // по собственной горячей клавише.
+    // по собственной горячей клавише. Решения по клавишам принимает
+    // `raw_key_handler`: переназначение F1-F12 и автозамена (hotstrings).
     #[cfg(windows)]
     {
         let config = Arc::clone(&shared);
         let provider = Arc::clone(&provider);
+        let hotstring_state = Arc::new(Mutex::new(crate::hotstring::HotstringState::default()));
         return crate::kbdhook::run(
-            move |key: KeyId| resolve_action(key, &config, provider.as_ref()).is_some(),
+            move |raw: RawKeyDown| -> RawDecision {
+                raw_key_handler(raw, &hotstring_state, &config, provider.as_ref())
+            },
             sender,
             intercept_enabled,
         );
@@ -84,14 +134,101 @@ pub fn run(
         let _ = intercept_enabled;
         rdev::listen(move |event: Event| {
             if let EventType::KeyPress(key) = event.event_type {
-                if sender.send(key_id(key)).is_err() {
-                    log::error!("рабочий поток обработки завершился, перехват остановлен");
+                if let Some(key) = key_id(key) {
+                    if sender.send(HookEvent::Key(key)).is_err() {
+                        log::error!("рабочий поток обработки завершился, перехват остановлен");
+                    }
                 }
             }
         })
         .map_err(|err| anyhow::anyhow!("не удалось запустить перехват клавиш: {err:?}"))?;
 
         Ok(())
+    }
+}
+
+/// Решение по одному нажатию: F1-F12 (переназначение) и автозамена.
+#[cfg(windows)]
+fn raw_key_handler(
+    raw: RawKeyDown,
+    hotstring_state: &Mutex<crate::hotstring::HotstringState>,
+    config: &RwLock<Config>,
+    provider: &dyn ForegroundProvider,
+) -> RawDecision {
+    let mut hs = hotstring_state
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+
+    // F1-F12: существующая логика переназначения.
+    if let Some(key) = vk_to_key_id(raw.vk) {
+        hs.engine.reset();
+        drop(hs);
+        return match resolve_action(key, config, provider) {
+            Some(_) => RawDecision::Key(key),
+            None => RawDecision::Pass,
+        };
+    }
+
+    let guard = config.read().unwrap_or_else(|err| err.into_inner());
+    if guard.hotstrings.is_empty() {
+        hs.engine.reset();
+        return RawDecision::Pass;
+    }
+
+    // Зажаты Ctrl/Alt/Win — это команда, а не текст.
+    if crate::hotstring::shortcut_modifier_down() {
+        hs.engine.on_special();
+        return RawDecision::Pass;
+    }
+
+    if crate::hotstring::RESET_KEYS.contains(&raw.vk) {
+        hs.engine.on_special();
+        return RawDecision::Pass;
+    }
+    if crate::hotstring::KEEP_KEYS.contains(&raw.vk) {
+        return RawDecision::Pass;
+    }
+    if raw.vk == crate::hotstring::VK_BACK {
+        hs.engine.on_backspace();
+        return RawDecision::Pass;
+    }
+
+    // Enter — разделитель, запускающий замену.
+    let ch = if raw.vk == crate::hotstring::VK_RETURN {
+        Some('\n')
+    } else {
+        crate::hotstring::vk_to_char(raw.vk, raw.scan)
+    };
+    let Some(ch) = ch else {
+        hs.engine.on_special();
+        return RawDecision::Pass;
+    };
+
+    // Автозамена работает только в целевых окнах.
+    if !hs.window_allowed(&guard.settings, &guard.target_processes, provider) {
+        hs.engine.reset();
+        return RawDecision::Pass;
+    }
+
+    match hs.engine.on_char(ch, &guard.hotstrings) {
+        HotstringDecision::None => RawDecision::Pass,
+        HotstringDecision::Expand(found) => {
+            let Some(hotstring) = guard.hotstrings.get(found.index) else {
+                return RawDecision::Pass;
+            };
+            let base = crate::placeholders::expand(&hotstring.value, &guard.settings);
+            let (text, send_enter) = if found.delimiter == '\n' {
+                (base, true)
+            } else {
+                (format!("{base}{}", found.delimiter), false)
+            };
+            log::info!("автозамена: {} → {}", hotstring.trigger, shorten(&text, 40));
+            RawDecision::Expand {
+                backspaces: found.backspaces,
+                text,
+                send_enter,
+            }
+        }
     }
 }
 
@@ -126,13 +263,8 @@ fn resolve_action(
     };
     log::debug!("{key}: активное окно — {}", foreground.describe());
 
-    if settings.exclude_own_process && foreground.pid == std::process::id() {
-        log::debug!("{key}: пропущено, активное окно принадлежит этой программе");
-        return None;
-    }
-
-    if !matcher::any_matches(&filters, &foreground) {
-        log::debug!("{key}: пропущено, процесс не входит в список целевых");
+    if !crate::hotstring::window_matches(&foreground, &settings, &filters) {
+        log::debug!("{key}: пропущено, активное окно не подходит (фильтр процессов или своё окно)");
         return None;
     }
 
@@ -162,52 +294,140 @@ fn try_handle_keypress(
         return Ok(());
     };
 
-    let text = render_action(&remapping)?;
+    let settings = snapshot_settings(config);
+    let actions = render_actions(&remapping, &settings)?;
 
-    if injector.is_none() {
-        let delay_ms = {
-            let guard = config.read().unwrap_or_else(|err| err.into_inner());
-            guard.settings.typing_delay_ms
-        };
-        let delay = std::time::Duration::from_millis(delay_ms);
-        match TextInjector::with_delay(delay) {
-            Ok(value) => *injector = Some(value),
-            Err(err) => {
-                log::error!("ввод недоступен: {err:#}");
-                return Ok(());
-            }
-        }
-    }
-
-    let Some(injector) = injector.as_mut() else {
+    if !ensure_injector(injector, config) {
         return Ok(());
-    };
+    }
+    let injector = injector.as_mut().expect("инжектор создан в ensure_injector");
 
-    injector.insert(&text)?;
-    log::info!("{key}: вставлено — {}", shorten(&text, 60));
+    injector.execute(&actions)?;
+    log::info!("{key}: выполнено — {}", shorten(&describe_actions(&actions), 60));
     Ok(())
 }
 
-fn render_action(remapping: &Remapping) -> Result<String> {
+/// Превращает назначение клавиши в последовательность действий ввода.
+/// Текст проходит через подстановки %DATE%/%TIME%/%CLIPBOARD%.
+fn render_actions(remapping: &Remapping, settings: &crate::config::Settings) -> Result<Vec<Action>> {
     match remapping {
-        Remapping::Text { value } => Ok(value.clone()),
-        Remapping::SpecialChar { value, .. } => Ok(value.clone()),
-        Remapping::DateTime { format } => datetime::format_now(format),
+        Remapping::Text { value } => Ok(vec![Action::Text(crate::placeholders::expand(value, settings))]),
+        Remapping::SpecialChar { value, .. } => {
+            Ok(vec![Action::Text(crate::placeholders::expand(value, settings))])
+        }
+        Remapping::DateTime { format } => Ok(vec![Action::Text(datetime::format_now(format)?)]),
+        Remapping::Sequence { steps } => steps
+            .iter()
+            .map(|step| render_step(step, settings))
+            .collect(),
+    }
+}
+
+fn render_step(step: &Step, settings: &crate::config::Settings) -> Result<Action> {
+    match step {
+        Step::Text { value } => Ok(Action::Text(crate::placeholders::expand(value, settings))),
+        Step::SpecialChar { value } => Ok(Action::Text(value.clone())),
+        Step::DateTime { format } => Ok(Action::Text(datetime::format_now(format)?)),
+        Step::Key { key } => Ok(Action::Key(match key {
+            StepKey::Tab => enigo::Key::Tab,
+            StepKey::Enter => enigo::Key::Return,
+        })),
+        Step::Delay { ms } => Ok(Action::Delay(Duration::from_millis(*ms))),
+    }
+}
+
+/// Короткое описание выполненных действий для журнала.
+fn describe_actions(actions: &[Action]) -> String {
+    let joined: Vec<String> = actions
+        .iter()
+        .map(|action| match action {
+            Action::Text(text) => text.replace('\n', "\\n"),
+            Action::Key(key) => match *key {
+                enigo::Key::Tab => "[Tab]".to_string(),
+                enigo::Key::Return => "[Enter]".to_string(),
+                _ => "[клавиша]".to_string(),
+            },
+            Action::Delay(duration) => format!("[пауза {} мс]", duration.as_millis()),
+        })
+        .collect();
+    joined.join(" + ")
+}
+
+/// Лениво создаёт инжектор ввода с задержкой из настроек.
+/// Возвращает false, если ввод недоступен (ошибка уже залогирована).
+fn ensure_injector(injector: &mut Option<TextInjector>, config: &RwLock<Config>) -> bool {
+    if injector.is_some() {
+        return true;
+    }
+    let delay_ms = {
+        let guard = config.read().unwrap_or_else(|err| err.into_inner());
+        guard.settings.typing_delay_ms
+    };
+    match TextInjector::with_delay(Duration::from_millis(delay_ms)) {
+        Ok(value) => {
+            *injector = Some(value);
+            true
+        }
+        Err(err) => {
+            log::error!("ввод недоступен: {err:#}");
+            false
+        }
     }
 }
 
 fn spawn_worker(
     shared: Arc<RwLock<Config>>,
-    receiver: mpsc::Receiver<KeyId>,
+    receiver: mpsc::Receiver<HookEvent>,
     provider: Arc<dyn ForegroundProvider>,
 ) {
     std::thread::spawn(move || {
         let mut injector: Option<TextInjector> = None;
-        for key in receiver {
-            handle_keypress(key, &shared, &mut injector, provider.as_ref());
+        for event in receiver {
+            match event {
+                HookEvent::Key(key) => {
+                    handle_keypress(key, &shared, &mut injector, provider.as_ref());
+                }
+                HookEvent::Hotstring {
+                    backspaces,
+                    text,
+                    send_enter,
+                } => {
+                    handle_hotstring(backspaces, &text, send_enter, &shared, &mut injector);
+                }
+            }
         }
         log::debug!("рабочий поток обработки клавиш завершён");
     });
+}
+
+/// Выполняет автозамену: стирает набранный триггер и вставляет текст.
+fn handle_hotstring(
+    backspaces: usize,
+    text: &str,
+    send_enter: bool,
+    config: &RwLock<Config>,
+    injector: &mut Option<TextInjector>,
+) {
+    let result = (|| -> Result<()> {
+        if !ensure_injector(injector, config) {
+            return Ok(());
+        }
+        let injector = injector.as_mut().expect("инжектор создан в ensure_injector");
+
+        let mut actions: Vec<Action> = Vec::with_capacity(backspaces + 2);
+        for _ in 0..backspaces {
+            actions.push(Action::Key(enigo::Key::Backspace));
+        }
+        actions.push(Action::Text(text.to_string()));
+        if send_enter {
+            actions.push(Action::Key(enigo::Key::Return));
+        }
+        injector.execute(&actions)
+    })();
+
+    if let Err(err) = result {
+        log::error!("автозамена: {err:#}");
+    }
 }
 
 fn spawn_config_watcher(config_path: PathBuf, shared: Arc<RwLock<Config>>) {
@@ -299,8 +519,24 @@ fn print_summary(config_path: &Path, config: &Config) {
     } else {
         console::print_line("Назначенные клавиши:");
         for (key, remapping) in &config.remappings {
-            console::print_line(&format!("  {key} — {}", remapping.describe()));
+            if let Remapping::Sequence { steps } = remapping {
+                console::print_line(&format!("  {key} — последовательность (шагов: {}):", steps.len()));
+                for (i, step) in steps.iter().enumerate() {
+                    console::print_line(&format!("    {}. {}", i + 1, step.describe()));
+                }
+            } else {
+                console::print_line(&format!("  {key} — {}", remapping.describe()));
+            }
         }
+    }
+
+    if config.hotstrings.is_empty() {
+        console::print_line("Автозамена (hotstrings) не настроена.");
+    } else {
+        console::print_line(&format!(
+            "Строк автозамены: {} (триггер + разделитель → вставка).",
+            config.hotstrings.len()
+        ));
     }
 }
 
@@ -336,6 +572,22 @@ fn shorten(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn maps_function_key_codes() {
+        for (index, key) in KeyId::ALL.iter().enumerate() {
+            assert_eq!(vk_to_key_id(VK_F1 + index as u32), Some(*key));
+        }
+    }
+
+    #[test]
+    fn ignores_other_codes() {
+        assert_eq!(vk_to_key_id(VK_F1 - 1), None);
+        assert_eq!(vk_to_key_id(VK_F12 + 1), None);
+        // VK_ESCAPE и прочие клавиши вне диапазона F1-F12.
+        assert_eq!(vk_to_key_id(0x1B), None);
+        assert_eq!(vk_to_key_id(0x41), None);
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn maps_all_function_keys() {
@@ -366,40 +618,112 @@ mod tests {
         assert_eq!(key_id(Key::Space), None);
     }
 
+    fn settings() -> crate::config::Settings {
+        crate::config::Settings::default()
+    }
+
+    fn text_of(actions: &[Action]) -> String {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
     #[test]
     fn renders_text_and_special_char() {
-        assert_eq!(
-            render_action(&Remapping::Text {
-                value: "раз\nдва".to_string()
-            })
-            .unwrap(),
-            "раз\nдва"
-        );
-        assert_eq!(
-            render_action(&Remapping::SpecialChar {
+        let actions = render_actions(
+            &Remapping::Text {
+                value: "раз\nдва".to_string(),
+            },
+            &settings(),
+        )
+        .unwrap();
+        assert_eq!(text_of(&actions), "раз\nдва");
+
+        let actions = render_actions(
+            &Remapping::SpecialChar {
                 value: "₽".to_string(),
                 label: None,
-            })
-            .unwrap(),
-            "₽"
-        );
+            },
+            &settings(),
+        )
+        .unwrap();
+        assert_eq!(text_of(&actions), "₽");
     }
 
     #[test]
     fn renders_datetime() {
-        let rendered = render_action(&Remapping::DateTime {
-            format: "%Y-%m-%d".to_string(),
-        })
+        let actions = render_actions(
+            &Remapping::DateTime {
+                format: "%Y-%m-%d".to_string(),
+            },
+            &settings(),
+        )
         .unwrap();
-        assert_eq!(rendered.len(), 10);
+        assert_eq!(text_of(&actions).len(), 10);
     }
 
     #[test]
     fn invalid_datetime_format_returns_error() {
-        let result = render_action(&Remapping::DateTime {
-            format: "%Q".to_string(),
-        });
+        let result = render_actions(
+            &Remapping::DateTime {
+                format: "%Q".to_string(),
+            },
+            &settings(),
+        );
         assert!(result.is_err(), "неверный формат должен возвращать ошибку");
+    }
+
+    #[test]
+    fn renders_sequence_with_keys_and_delays() {
+        let actions = render_actions(
+            &Remapping::Sequence {
+                steps: vec![
+                    Step::Text { value: "Иван".to_string() },
+                    Step::Key { key: StepKey::Tab },
+                    Step::Text { value: "иванов@example.com".to_string() },
+                    Step::Key { key: StepKey::Enter },
+                    Step::Delay { ms: 50 },
+                ],
+            },
+            &settings(),
+        )
+        .unwrap();
+
+        assert_eq!(actions.len(), 5);
+        assert_eq!(text_of(&actions), "Иван+иванов@example.com");
+        assert!(matches!(actions[1], Action::Key(k) if k == enigo::Key::Tab));
+        assert!(matches!(actions[3], Action::Key(k) if k == enigo::Key::Return));
+        assert!(matches!(actions[4], Action::Delay(d) if d == std::time::Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn sequence_text_gets_placeholders() {
+        let actions = render_actions(
+            &Remapping::Sequence {
+                steps: vec![Step::Text { value: "Отчёт за %DATE%".to_string() }],
+            },
+            &settings(),
+        )
+        .unwrap();
+        assert!(!text_of(&actions).contains("%DATE%"));
+    }
+
+    #[test]
+    fn describes_actions_for_log() {
+        let actions = vec![
+            Action::Text("Иван".to_string()),
+            Action::Key(enigo::Key::Tab),
+            Action::Delay(std::time::Duration::from_millis(50)),
+        ];
+        let described = describe_actions(&actions);
+        assert!(described.contains("Иван"), "{described}");
+        assert!(described.contains("[Tab]"), "{described}");
+        assert!(described.contains("пауза 50 мс"), "{described}");
     }
 
     #[test]

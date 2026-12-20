@@ -91,6 +91,52 @@ impl std::str::FromStr for KeyId {
     }
 }
 
+/// Клавиша внутри последовательности действий.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKey {
+    Tab,
+    Enter,
+}
+
+impl StepKey {
+    pub fn title(self) -> &'static str {
+        match self {
+            StepKey::Tab => "Tab",
+            StepKey::Enter => "Enter",
+        }
+    }
+}
+
+/// Один шаг последовательности: вставка текста или нажатие клавиши.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Step {
+    /// Текст (поддерживает подстановки %DATE%, %TIME%, %CLIPBOARD%).
+    Text { value: String },
+    /// Спецсимвол.
+    SpecialChar { value: String },
+    /// Дата/время по формату.
+    DateTime { format: String },
+    /// Нажатие клавиши Tab или Enter.
+    Key { key: StepKey },
+    /// Пауза в миллисекундах.
+    Delay { ms: u64 },
+}
+
+impl Step {
+    /// Короткое описание для консоли и предпросмотра в GUI.
+    pub fn describe(&self) -> String {
+        match self {
+            Step::Text { value } => format!("текст: {}", truncate(value, 40)),
+            Step::SpecialChar { value } => format!("символ {value}"),
+            Step::DateTime { format } => format!("дата/время: {format}"),
+            Step::Key { key } => format!("клавиша {}", key.title()),
+            Step::Delay { ms } => format!("пауза {ms} мс"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Remapping {
@@ -106,6 +152,9 @@ pub enum Remapping {
 
     #[serde(rename = "datetime")]
     DateTime { format: String },
+
+    #[serde(rename = "sequence")]
+    Sequence { steps: Vec<Step> },
 }
 
 impl Remapping {
@@ -125,6 +174,9 @@ impl Remapping {
                 _ => format!("символ {value}"),
             },
             Remapping::DateTime { format } => format!("дата/время: {format}"),
+            Remapping::Sequence { steps } => {
+                format!("последовательность (шагов: {})", steps.len())
+            }
         }
     }
 }
@@ -136,6 +188,49 @@ fn truncate(s: &str, max: usize) -> String {
         let cut: String = s.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
     }
+}
+
+/// Максимальная допустимая пауза в шаге последовательности.
+pub const MAX_DELAY_MS: u64 = 10_000;
+
+fn validate_step(key: KeyId, index: usize, step: &Step, now: &chrono::DateTime<chrono::Local>) -> Result<()> {
+    match step {
+        Step::Text { value } => {
+            if value.is_empty() {
+                bail!("{key}: шаг {index} последовательности — пустой текст");
+            }
+        }
+        Step::SpecialChar { value } => {
+            if value.is_empty() {
+                bail!("{key}: шаг {index} последовательности — пустой символ");
+            }
+        }
+        Step::DateTime { format } => {
+            if format.trim().is_empty() {
+                bail!("{key}: шаг {index} последовательности — пустой формат даты/времени");
+            }
+            datetime::render_datetime(format, now).map_err(|e| {
+                anyhow!("{key}: шаг {index}: неверный формат даты/времени {format:?}: {e}")
+            })?;
+        }
+        Step::Key { .. } => {}
+        Step::Delay { ms } => {
+            if *ms > MAX_DELAY_MS {
+                bail!("{key}: шаг {index}: пауза {ms} мс превышает максимум {MAX_DELAY_MS} мс");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Строка автозамены: при вводе триггера и разделителя (пробел, знак
+/// препинания, Enter) триггер заменяется на значение.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotstring {
+    /// Триггер, например `;договор`. Пробелы внутри не допускаются.
+    pub trigger: String,
+    /// Текст, который вставится вместо триггера.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +302,37 @@ pub struct Settings {
     /// Задержка между символами при вставке текста, в миллисекундах.
     /// 0 — без задержки (максимальная скорость).
     pub typing_delay_ms: u64,
+    /// Формат даты для подстановки `%DATE%` в текстах и автозамене.
+    pub date_format: String,
+    /// Формат времени для подстановки `%TIME%` в текстах и автозамене.
+    pub time_format: String,
+    /// Тема оформления GUI-редактора.
+    pub theme: Theme,
+}
+
+/// Вариант темы GUI-редактора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Как в системных настройках Windows.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    #[cfg(feature = "gui")]
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    #[cfg(feature = "gui")]
+    pub fn title(self) -> &'static str {
+        match self {
+            Theme::System => "Как в Windows",
+            Theme::Light => "Светлая",
+            Theme::Dark => "Тёмная",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -216,6 +342,9 @@ impl Default for Settings {
             reload_config_on_change: false,
             exclude_own_process: true,
             typing_delay_ms: 0,
+            date_format: "%d.%m.%Y".to_string(),
+            time_format: "%H:%M".to_string(),
+            theme: Theme::default(),
         }
     }
 }
@@ -237,6 +366,8 @@ pub struct Config {
     pub target_processes: Vec<TargetProcess>,
     #[serde(default)]
     pub remappings: BTreeMap<KeyId, Remapping>,
+    #[serde(default)]
+    pub hotstrings: Vec<Hotstring>,
 }
 
 impl Default for Config {
@@ -246,6 +377,7 @@ impl Default for Config {
             settings: Settings::default(),
             target_processes: Vec::new(),
             remappings: BTreeMap::new(),
+            hotstrings: Vec::new(),
         }
     }
 }
@@ -297,6 +429,31 @@ impl Config {
                         anyhow!("{key}: неверный формат даты/времени {format:?}: {e}")
                     })?;
                 }
+                Remapping::Sequence { steps } => {
+                    if steps.is_empty() {
+                        bail!("{key}: последовательность не может быть пустой");
+                    }
+                    for (i, step) in steps.iter().enumerate() {
+                        validate_step(*key, i, step, &now)?;
+                    }
+                }
+            }
+        }
+
+        let mut seen_triggers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (i, hotstring) in self.hotstrings.iter().enumerate() {
+            let trigger = hotstring.trigger.trim();
+            if trigger.is_empty() {
+                bail!("hotstrings[{i}]: триггер не может быть пустым");
+            }
+            if trigger.chars().any(char::is_whitespace) {
+                bail!("hotstrings[{i}]: триггер не должен содержать пробелы: {trigger:?}");
+            }
+            if hotstring.value.trim().is_empty() {
+                bail!("hotstrings[{i}]: значение автозамены не может быть пустым");
+            }
+            if !seen_triggers.insert(trigger.to_lowercase()) {
+                bail!("hotstrings[{i}]: повторяющийся триггер {trigger:?}");
             }
         }
 
@@ -711,6 +868,103 @@ mod tests {
             },
         );
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn hotstrings_roundtrip_json() {
+        let mut config = Config::default();
+        config.hotstrings.push(Hotstring {
+            trigger: ";договор".to_string(),
+            value: "Здравствуйте!\n\nС уважением".to_string(),
+        });
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"hotstrings\""), "{json}");
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, config);
+        assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn hotstrings_missing_field_is_empty() {
+        let config: Config = serde_json::from_str(r#"{"version": 1}"#).unwrap();
+        assert!(config.hotstrings.is_empty());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn theme_defaults_to_system_and_roundtrips() {
+        let config: Config = serde_json::from_str(r#"{"version": 1}"#).unwrap();
+        assert_eq!(config.settings.theme, Theme::System);
+
+        let mut config = Config::default();
+        config.settings.theme = Theme::Dark;
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"theme\":\"dark\""), "{json}");
+        let loaded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.settings.theme, Theme::Dark);
+        assert!(loaded.validate().is_ok());
+    }
+
+    #[test]
+    fn sequence_remapping_roundtrip_and_validation() {
+        let mut config = Config::default();
+        config.remappings.insert(
+            KeyId::F3,
+            Remapping::Sequence {
+                steps: vec![
+                    Step::Text { value: "Иван".to_string() },
+                    Step::Key { key: StepKey::Tab },
+                    Step::Text { value: "иванов@example.com".to_string() },
+                    Step::Delay { ms: 50 },
+                ],
+            },
+        );
+        assert!(config.validate().is_ok());
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"sequence\""), "{json}");
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, config);
+
+        // Пустая последовательность — ошибка.
+        config.remappings.insert(KeyId::F4, Remapping::Sequence { steps: vec![] });
+        assert!(config.validate().is_err());
+
+        // Пауза выше максимума — ошибка.
+        config.remappings.remove(&KeyId::F4);
+        config.remappings.insert(
+            KeyId::F4,
+            Remapping::Sequence {
+                steps: vec![Step::Delay { ms: MAX_DELAY_MS + 1 }],
+            },
+        );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_bad_hotstrings() {
+        // Пустой триггер.
+        let mut config = Config::default();
+        config.hotstrings.push(Hotstring { trigger: "  ".to_string(), value: "текст".to_string() });
+        assert!(config.validate().is_err());
+
+        // Пробел в триггере.
+        let mut config = Config::default();
+        config.hotstrings.push(Hotstring { trigger: ";д говор".to_string(), value: "текст".to_string() });
+        assert!(config.validate().is_err());
+
+        // Пустое значение.
+        let mut config = Config::default();
+        config.hotstrings.push(Hotstring { trigger: ";д".to_string(), value: " ".to_string() });
+        assert!(config.validate().is_err());
+
+        // Повторяющийся триггер (регистр не важен).
+        let mut config = Config::default();
+        config.hotstrings.push(Hotstring { trigger: ";Д".to_string(), value: "один".to_string() });
+        config.hotstrings.push(Hotstring { trigger: ";д".to_string(), value: "два".to_string() });
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("триггер"), "{err}");
     }
 
     #[test]

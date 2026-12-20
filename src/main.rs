@@ -9,23 +9,26 @@ mod datetime;
 mod gui;
 mod hook;
 #[cfg(windows)]
+mod hotstring;
+#[cfg(windows)]
 mod kbdhook;
 mod input;
 mod logging;
 mod matcher;
+mod placeholders;
 mod process_info;
 mod single_instance;
 mod special_chars;
+#[cfg(feature = "gui")]
+mod theme;
+#[cfg(windows)]
+mod tray;
 
 use clap::Parser;
 
 use cli::{Cli, Command};
 
 fn main() {
-    // Защита от повторного запуска: два экземпляра поставили бы по себе hook
-    // перехвата клавиш, и каждое нажатие обрабатывалось бы дважды.
-    single_instance::ensure_single_instance();
-
     // Устанавливаем обработчик Ctrl+C ДО инициализации логирования,
     // чтобы env_logger не успел перехватить сигнал и завершить процесс.
     ctrlc::install();
@@ -71,6 +74,12 @@ fn main() {
             commands::list_processes::execute(config.as_deref(), None)
         }
         Some(Command::Autostart { enable, disable }) => autostart_command(enable, disable),
+        Some(Command::Export { config, profile, to }) => {
+            commands::export::execute(config.as_deref(), profile.as_deref(), &to)
+        }
+        Some(Command::Import { file, config, profile }) => {
+            commands::import::execute(&file, config.as_deref(), profile.as_deref())
+        }
         Some(Command::Profiles) => {
             let profiles = config::Config::list_profiles();
             if profiles.is_empty() {
