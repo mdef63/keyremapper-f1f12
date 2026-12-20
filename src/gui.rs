@@ -460,6 +460,26 @@ impl GuiApp {
     }
 }
 
+/// Запускает перехват отдельным процессом (`run --minimized`).
+///
+/// Вызывать `commands::run::execute` прямо из окна нельзя: он блокирует
+/// цикл событий egui до остановки перехвата, и GUI «виснет».
+fn spawn_interception(config_path: &std::path::Path) -> anyhow::Result<()> {
+    use std::process::Command;
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["run", "--minimized", "--config"]).arg(config_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: не показывать консоль, если exe собран без GUI-фичи.
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
@@ -487,9 +507,7 @@ impl eframe::App for GuiApp {
                         self.state.save(&path);
                         if self.state.status.as_ref().is_some_and(|(ok, _)| *ok) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            if let Err(err) =
-                                crate::commands::run::execute(Some(path.as_path()), None, false, false)
-                            {
+                            if let Err(err) = spawn_interception(&path) {
                                 self.state.status = Some((false, format!("Ошибка запуска: {err:#}")));
                             }
                         }
