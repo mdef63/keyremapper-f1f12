@@ -586,19 +586,50 @@ impl eframe::App for GuiApp {
                     ui.checkbox(&mut self.state.config.settings.exclude_own_process, "Игнорировать своё окно");
 
                     ui.add_space(4.0);
+                    let mut theme_changed = false;
                     egui::ComboBox::from_id_source("theme")
                         .width(170.0)
                         .selected_text(self.state.config.settings.theme.title())
                         .show_ui(ui, |ui| {
                             for theme in Theme::ALL {
-                                ui.selectable_value(
-                                    &mut self.state.config.settings.theme,
-                                    theme,
-                                    theme.title(),
-                                );
+                                if ui
+                                    .selectable_value(
+                                        &mut self.state.config.settings.theme,
+                                        theme,
+                                        theme.title(),
+                                    )
+                                    .changed()
+                                {
+                                    theme_changed = true;
+                                }
                             }
                         });
-                    ui.small("Тема оформления окна настройки (применится после перезапуска)");
+                    if theme_changed {
+                        // Тема — настройка программы, а не черновик клавиши:
+                        // применяем сразу и сохраняем, иначе при перезапуске
+                        // редактор перечитает файл и изменение потеряется.
+                        let theme = self.state.config.settings.theme;
+                        let dark = crate::theme::resolve(theme) == Some(true);
+                        ctx.set_visuals(if dark {
+                            egui::Visuals::dark()
+                        } else {
+                            egui::Visuals::light()
+                        });
+                        let path = self.config_path.clone();
+                        self.state.save(&path);
+                        if self
+                            .state
+                            .status
+                            .as_ref()
+                            .is_some_and(|(ok, _)| *ok)
+                        {
+                            self.state.status = Some((
+                                true,
+                                format!("Тема «{}» применена и сохранена", theme.title()),
+                            ));
+                        }
+                    }
+                    ui.small("Тема применяется сразу и сохраняется в файл");
 
                     ui.add_space(4.0);
                     let mut autostart = self.state.autostart;
