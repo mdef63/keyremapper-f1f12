@@ -94,7 +94,10 @@ unsafe fn install_inner(enabled: Arc<AtomicBool>) -> Result<()> {
     let hmodule = GetModuleHandleW(PCWSTR::null())?;
     let hinstance = HINSTANCE(hmodule.0);
     let class_name = to_wide(CLASS_NAME);
-    let cursor = LoadCursorW(hinstance, IDC_ARROW)?;
+    // Стандартный курсор берём системный (NULL-экземпляр): в exe без фичи
+    // консоли нет собственных ресурсных курсоров, и LoadCursorW упал бы
+    // с ERROR_RESOURCE_TYPE_NOT_FOUND.
+    let cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW)?;
 
     let wnd_class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -167,7 +170,11 @@ unsafe fn add_icon(ptr: *const TrayState) -> Result<()> {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = TRAY_CALLBACK;
     data.hIcon = state.icon;
-    data.szTip.copy_from_slice(&tip);
+    // szTip — фиксированный массив [u16; 128]; копируем ровно столько,
+    // сколько занимает строка (to_wide уже добавляет нулевой терминатор,
+    // остаток массива обнулён Default).
+    let len = tip.len().min(data.szTip.len());
+    data.szTip[..len].copy_from_slice(&tip[..len]);
 
     if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
         bail!("не удалось добавить значок в трей");
@@ -189,7 +196,8 @@ unsafe fn update_tip(ptr: *const TrayState) {
     data.hWnd = state.hwnd;
     data.uID = TRAY_ID;
     data.uFlags = NIF_TIP;
-    data.szTip.copy_from_slice(&tip);
+    let len = tip.len().min(data.szTip.len());
+    data.szTip[..len].copy_from_slice(&tip[..len]);
 
     let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
 }
