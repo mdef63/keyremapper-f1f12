@@ -303,6 +303,7 @@ struct AppState {
     selected_key: Option<KeyId>,
     drafts: Vec<Option<KeyDraft>>,
     status: Option<(bool, String)>,
+    autostart: bool,
 }
 
 impl AppState {
@@ -312,6 +313,7 @@ impl AppState {
             selected_key: None,
             drafts: vec![None; KeyId::ALL.len()],
             status: None,
+            autostart: crate::autostart::is_registered().unwrap_or(false),
         }
     }
 
@@ -579,6 +581,34 @@ impl eframe::App for GuiApp {
                             }
                         });
                     ui.small("Тема оформления окна настройки (применится после перезапуска)");
+
+                    ui.add_space(4.0);
+                    let mut autostart = self.state.autostart;
+                    if ui.checkbox(&mut autostart, "Запускать вместе с Windows").changed() {
+                        let result = if autostart {
+                            crate::autostart::register()
+                        } else {
+                            crate::autostart::unregister()
+                        };
+                        match result {
+                            Ok(()) => {
+                                self.state.autostart = autostart;
+                                self.state.status = Some((
+                                    true,
+                                    if autostart {
+                                        "Автозапуск вместе с Windows включён".to_string()
+                                    } else {
+                                        "Автозапуск вместе с Windows отключён".to_string()
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                self.state
+                                    .status = Some((false, format!("Не удалось изменить автозапуск: {err:#}")));
+                            }
+                        }
+                    }
+                    ui.small("Программа будет запускаться при входе в систему (тихо, в трей)");
 
                     ui.add_space(4.0);
                     let mut delay = self.state.config.settings.typing_delay_ms as i64;
