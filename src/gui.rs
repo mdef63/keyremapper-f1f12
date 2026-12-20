@@ -1,0 +1,782 @@
+//! GUI-интерфейс для настройки клавиш, целевых процессов и параметров.
+//!
+//! Использует egui/eframe. Конфигурация держится в памяти до нажатия
+//! «Сохранить и закрыть» или «Сохранить», затем пишется атомарно в файл.
+
+use eframe::egui;
+
+use crate::config::{Config, KeyId, Remapping, Settings, TargetProcess};
+use crate::{datetime, special_chars};
+
+/// Тип действия, выбранное в редакторе. Отделяется от `Remapping`,
+/// чтобы пользователь мог начать настройку до ввода значений.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionType {
+    None,
+    Text,
+    SpecialChar,
+    DateTime,
+}
+
+impl ActionType {
+    const ALL: [ActionType; 4] = [ActionType::None, ActionType::Text, ActionType::SpecialChar, ActionType::DateTime];
+
+    fn title(self) -> &'static str {
+        match self {
+            ActionType::None => "Не назначено",
+            ActionType::Text => "Текст",
+            ActionType::SpecialChar => "Спецсимвол",
+            ActionType::DateTime => "Дата/время",
+        }
+    }
+
+    fn from_remapping(remapping: Option<&Remapping>) -> Self {
+        match remapping {
+            Some(Remapping::Text { .. }) => ActionType::Text,
+            Some(Remapping::SpecialChar { .. }) => ActionType::SpecialChar,
+            Some(Remapping::DateTime { .. }) => ActionType::DateTime,
+            None => ActionType::None,
+        }
+    }
+}
+
+/// Промежуточное состояние редактора выбранной клавиши.
+///
+/// Хранится отдельно от `Config`, чтобы незавершённые правки не ломали
+/// валидацию при переключении между клавишами.
+#[derive(Debug, Clone)]
+struct KeyDraft {
+    action_type: ActionType,
+    text: String,
+    special_value: String,
+    special_index: usize,
+    datetime_format: String,
+}
+
+impl KeyDraft {
+    fn new() -> Self {
+        Self {
+            action_type: ActionType::None,
+            text: String::new(),
+            special_value: String::new(),
+            special_index: 0,
+            datetime_format: String::new(),
+        }
+    }
+
+    /// Первый пресет формата подставляется при выборе типа «Дата/время»,
+    /// а не заранее: иначе черновик всегда выглядел бы заполненным.
+    fn default_datetime_format() -> &'static str {
+        datetime::FORMATS
+            .first()
+            .map(|preset| preset.format)
+            .unwrap_or("%Y-%m-%d")
+    }
+
+    fn from_remapping(remapping: Option<&Remapping>) -> Self {
+        let mut draft = Self::new();
+        draft.action_type = ActionType::from_remapping(remapping);
+
+        match remapping {
+            Some(Remapping::Text { value }) => draft.text = value.clone(),
+            Some(Remapping::SpecialChar { value, .. }) => {
+                draft.special_value = value.clone();
+                draft.special_index = special_chars::CATALOG
+                    .iter()
+                    .position(|item| item.value == value)
+                    .unwrap_or(0);
+            }
+            Some(Remapping::DateTime { format }) => draft.datetime_format = format.clone(),
+            None => {}
+        }
+
+        draft
+    }
+
+    /// Приводит черновик к согласованному виду: если тип не выбран, но одно
+    /// из полей заполнено, тип определяется по этому полю.
+    ///
+    /// Без этого набранный текст молча терялся бы до явного выбора типа
+    /// в выпадающем списке.
+    fn normalize(&mut self) {
+        if self.action_type != ActionType::None {
+            return;
+        }
+        if !self.text.trim().is_empty() {
+            self.action_type = ActionType::Text;
+        } else if !self.special_value.trim().is_empty() {
+            self.action_type = ActionType::SpecialChar;
+        } else if !self.datetime_format.trim().is_empty() {
+            self.action_type = ActionType::DateTime;
+        }
+    }
+
+    /// Собирает `Remapping` из черновика. Пустые значения означают «не назначено».
+    fn to_remapping(&self) -> Option<Remapping> {
+        match self.action_type {
+            ActionType::None => None,
+            ActionType::Text => {
+                if self.text.trim().is_empty() {
+                    None
+                } else {
+                    Some(Remapping::Text {
+                        value: self.text.clone(),
+                    })
+                }
+            }
+            ActionType::SpecialChar => {
+                if self.special_value.trim().is_empty() {
+                    None
+                } else {
+                    Some(Remapping::SpecialChar {
+                        value: self.special_value.clone(),
+                        label: None,
+                    })
+                }
+            }
+            ActionType::DateTime => {
+                if self.datetime_format.trim().is_empty() {
+                    None
+                } else {
+                    Some(Remapping::DateTime {
+                        format: self.datetime_format.clone(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Состояние GUI-приложения.
+struct AppState {
+    config: Config,
+    selected_key: Option<KeyId>,
+    drafts: Vec<Option<KeyDraft>>,
+    status: Option<(bool, String)>,
+}
+
+impl AppState {
+    fn new(config: Config) -> Self {
+        Self {
+            config,
+            selected_key: None,
+            drafts: vec![None; KeyId::ALL.len()],
+            status: None,
+        }
+    }
+
+    fn draft_slot(key: KeyId) -> usize {
+        KeyId::ALL
+            .iter()
+            .position(|item| *item == key)
+            .expect("клавиша вне списка KeyId::ALL")
+    }
+
+    fn draft_mut(&mut self, key: KeyId) -> &mut KeyDraft {
+        let slot = Self::draft_slot(key);
+        self.drafts[slot].get_or_insert_with(|| KeyDraft::from_remapping(self.config.remappings.get(&key)))
+    }
+
+    fn apply_draft(&mut self, key: KeyId) {
+        let slot = Self::draft_slot(key);
+        if let Some(draft) = self.drafts[slot].as_mut() {
+            draft.normalize();
+        }
+        let remapping = self.drafts[slot].as_ref().and_then(KeyDraft::to_remapping);
+        match remapping {
+            Some(remapping) => {
+                self.config.remappings.insert(key, remapping);
+            }
+            None => {
+                self.config.remappings.remove(&key);
+            }
+        }
+    }
+
+    fn save(&mut self, path: &std::path::Path) {
+        match self.config.validate().and_then(|()| Config::save_atomic(path, &self.config)) {
+            Ok(()) => self.status = Some((true, "Конфигурация сохранена".to_string())),
+            Err(err) => self.status = Some((false, format!("Не сохранено: {err:#}"))),
+        }
+    }
+}
+
+/// Запускает GUI-окно настройки.
+pub fn run(config: Config, config_path: std::path::PathBuf) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([960.0, 680.0])
+            .with_min_inner_size([760.0, 520.0])
+            .with_title("KeyRemapper — Настройка"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "KeyRemapper",
+        options,
+        Box::new(move |_cc| Box::new(GuiApp::new(config, config_path.clone()))),
+    )
+}
+
+struct GuiApp {
+    config_path: std::path::PathBuf,
+    state: AppState,
+}
+
+impl GuiApp {
+    fn new(config: Config, config_path: std::path::PathBuf) -> Self {
+        Self {
+            config_path,
+            state: AppState::new(config),
+        }
+    }
+}
+
+impl eframe::App for GuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("KeyRemapper");
+                ui.separator();
+                ui.label(format!("{}", self.state.config.remappings.len()));
+                ui.label("клавиш настроено");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Закрыть").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Сохранить").clicked() {
+                        let path = self.config_path.clone();
+                        self.state.save(&path);
+                    }
+                    if ui.button("Сохранить и запустить перехват").clicked() {
+                        let path = self.config_path.clone();
+                        self.state.save(&path);
+                        if self.state.status.as_ref().is_some_and(|(ok, _)| *ok) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            if let Err(err) =
+                                crate::commands::run::execute(Some(path.as_path()), None, false, false)
+                            {
+                                self.state.status = Some((false, format!("Ошибка запуска: {err:#}")));
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.small(format!(
+                "Файл: {}",
+                self.config_path.display()
+            ));
+
+            if let Some((ok, message)) = &self.state.status {
+                let color = if *ok { egui::Color32::GREEN } else { egui::Color32::LIGHT_RED };
+                ui.colored_label(color, message);
+            }
+        });
+
+        egui::SidePanel::left("keys_panel")
+            .resizable(false)
+            .default_width(210.0)
+            .show(ctx, |ui| {
+                ui.heading("Клавиши");
+                ui.add_space(4.0);
+
+                let previous = self.state.selected_key;
+                let mut selection = previous;
+
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for key in KeyId::ALL {
+                            let is_selected = selection == Some(key);
+                            let has_mapping = self.state.config.remappings.contains_key(&key);
+
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(is_selected, format!("{key}")).clicked() {
+                                    selection = Some(key);
+                                }
+                                if has_mapping {
+                                    ui.colored_label(egui::Color32::GREEN, "●");
+                                }
+                            });
+                        }
+                    });
+
+                // При смене клавиши черновик предыдущей применяется, иначе
+                // введённый текст потерялся бы при переходе к другой клавише.
+                if selection != previous {
+                    if let Some(key) = previous {
+                        self.state.apply_draft(key);
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.collapsing("Параметры", |ui| {
+                    egui::ComboBox::from_id_source("log_level")
+                        .width(170.0)
+                        .selected_text(self.state.config.settings.log_level.clone())
+                        .show_ui(ui, |ui| {
+                            for level in Settings::LEVELS {
+                                ui.selectable_value(
+                                    &mut self.state.config.settings.log_level,
+                                    level.to_string(),
+                                    level,
+                                );
+                            }
+                        });
+                    ui.small("Уровень журнала");
+
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.state.config.settings.reload_config_on_change, "Перечитывать конфиг");
+                    ui.checkbox(&mut self.state.config.settings.exclude_own_process, "Игнорировать своё окно");
+
+                    ui.add_space(4.0);
+                    let mut delay = self.state.config.settings.typing_delay_ms as i64;
+                    if ui
+                        .add(egui::DragValue::new(&mut delay).speed(1).suffix(" мс"))
+                        .changed()
+                    {
+                        self.state.config.settings.typing_delay_ms = delay.clamp(0, 500) as u64;
+                    }
+                    ui.small("Задержка печати (0 = без задержки)");
+                });
+
+                self.state.selected_key = selection;
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(key) = self.state.selected_key else {
+                ui.heading("Выберите клавишу слева");
+                ui.add_space(8.0);
+                ui.label("Нажмите на F1–F12 в левом списке, чтобы настроить её.");
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.colored_label(
+                    egui::Color32::GRAY,
+                    "Ctrl+Shift+F12 — включить/выключить перехват во время работы программы.",
+                );
+                return;
+            };
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.draw_key_editor(ui, key);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
+                self.draw_target_processes(ui);
+            });
+        });
+
+        ctx.request_repaint();
+    }
+}
+
+impl GuiApp {
+    fn draw_key_editor(&mut self, ui: &mut egui::Ui, key: KeyId) {
+        ui.horizontal(|ui| {
+            ui.heading(format!("Клавиша {key}"));
+            if self.state.config.remappings.contains_key(&key) {
+                ui.colored_label(egui::Color32::GREEN, "настроена");
+            }
+        });
+        ui.add_space(4.0);
+
+        let mut changed = false;
+        let mut remove_after = false;
+        let mut preview: Option<String> = None;
+
+        {
+            let draft = self.state.draft_mut(key);
+
+            ui.horizontal(|ui| {
+                ui.label("Действие:");
+                egui::ComboBox::from_id_source("action_type")
+                    .selected_text(draft.action_type.title())
+                    .show_ui(ui, |ui| {
+                        for action_type in ActionType::ALL {
+                            if ui
+                                .selectable_value(&mut draft.action_type, action_type, action_type.title())
+                                .changed()
+                            {
+                                changed = true;
+                                if action_type == ActionType::DateTime && draft.datetime_format.trim().is_empty() {
+                                    draft.datetime_format = KeyDraft::default_datetime_format().to_string();
+                                }
+                            }
+                        }
+                    });
+
+                if ui.button("Очистить").clicked() {
+                    draft.action_type = ActionType::None;
+                    draft.text.clear();
+                    draft.special_value.clear();
+                    remove_after = true;
+                }
+            });
+
+            match draft.action_type {
+                ActionType::None => {
+                    ui.colored_label(egui::Color32::GRAY, "Клавиша будет работать как обычно.");
+                }
+                ActionType::Text => {
+                    ui.label("Текст, который вставляется при нажатии:");
+                    if ui.text_edit_multiline(&mut draft.text).changed() {
+                        changed = true;
+                    }
+                    let lines = draft.text.lines().count();
+                    let chars = draft.text.chars().count();
+                    ui.small(if lines <= 1 {
+                        format!("Символов: {chars}")
+                    } else {
+                        format!("Строк: {lines}, символов: {chars}")
+                    });
+                    if !draft.text.trim().is_empty() {
+                        preview = Some(draft.text.clone());
+                    }
+                }
+                ActionType::SpecialChar => {
+                    ui.label("Символ из каталога или свой:");
+                    let catalog_len = special_chars::CATALOG.len();
+                    egui::ComboBox::from_id_source("special_char")
+                        .width(340.0)
+                        .selected_text(
+                            special_chars::CATALOG
+                                .get(draft.special_index)
+                                .map(|item| format!("{} — {}", item.value, item.name))
+                                .unwrap_or_else(|| "Свой символ".to_string()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (index, item) in special_chars::CATALOG.iter().enumerate() {
+                                if ui
+                                    .selectable_value(
+                                        &mut draft.special_index,
+                                        index,
+                                        format!("{}  {}", item.value, item.name),
+                                    )
+                                    .changed()
+                                {
+                                    draft.special_value = item.value.to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    let mut custom = draft.special_value.clone();
+                    if ui.text_edit_singleline(&mut custom).changed() {
+                        draft.special_value = custom;
+                        changed = true;
+                    }
+                    ui.small(format!("Каталог: {catalog_len} символов. Можно ввести свой."));
+                    if !draft.special_value.trim().is_empty() {
+                        preview = Some(draft.special_value.clone());
+                    }
+                }
+                ActionType::DateTime => {
+                    ui.label("Формат даты и времени:");
+                    let formats = datetime::FORMATS;
+                    egui::ComboBox::from_id_source("datetime_format")
+                        .width(340.0)
+                        .selected_text(&draft.datetime_format)
+                        .show_ui(ui, |ui| {
+                            for preset in formats {
+                                if ui
+                                    .selectable_value(&mut draft.datetime_format, preset.format.to_string(), preset.description)
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    let mut format = draft.datetime_format.clone();
+                    if ui.text_edit_singleline(&mut format).changed() {
+                        draft.datetime_format = format;
+                        changed = true;
+                    }
+
+                    match datetime::format_now(&draft.datetime_format) {
+                        Ok(value) => {
+                            ui.colored_label(egui::Color32::LIGHT_BLUE, format!("Пример: {value}"));
+                            preview = Some(value);
+                        }
+                        Err(err) => {
+                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Неверный формат: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(text) = preview {
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.colored_label(egui::Color32::GRAY, "Предпросмотр вставки:");
+                let truncated: String = text.chars().take(200).collect();
+                ui.label(&truncated);
+                if text.chars().count() > 200 {
+                    ui.small("…");
+                }
+            });
+        }
+
+        if remove_after {
+            self.state.config.remappings.remove(&key);
+        } else if changed {
+            self.state.apply_draft(key);
+        }
+    }
+
+    fn draw_target_processes(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Целевые процессы");
+
+        if self.state.config.target_processes.is_empty() {
+            ui.label("Список пуст — перехват работает глобально, в любом окне.");
+        }
+
+        let mut remove_index: Option<usize> = None;
+        let mut edits: Vec<(usize, String, String)> = Vec::new();
+
+        for (index, filter) in self.state.config.target_processes.iter().enumerate() {
+            let mut name = filter.name.clone().unwrap_or_default();
+            let mut title_regex = filter.title_regex.clone().unwrap_or_default();
+            let description = filter.describe();
+
+            ui.push_id(index, |ui| {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}. {description}", index + 1));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Удалить").clicked() {
+                                remove_index = Some(index);
+                            }
+                        });
+                    });
+
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut name).hint_text("notepad.exe"))
+                        .changed()
+                    {
+                        edits.push((index, name.clone(), title_regex.clone()));
+                    }
+
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut title_regex)
+                                .hint_text("заголовок окна (Regex, необязательно)"),
+                        )
+                        .changed()
+                    {
+                        edits.push((index, name.clone(), title_regex.clone()));
+                    }
+                });
+            });
+        }
+
+        for (index, name, title_regex) in edits {
+            let Some(filter) = self.state.config.target_processes.get_mut(index) else {
+                continue;
+            };
+            let name = name.trim().to_string();
+            let title_regex = title_regex.trim().to_string();
+            filter.name = if name.is_empty() { None } else { Some(name) };
+            filter.title_regex = if title_regex.is_empty() {
+                None
+            } else {
+                Some(title_regex)
+            };
+        }
+
+        if let Some(index) = remove_index {
+            self.state.config.target_processes.remove(index);
+        }
+
+        ui.add_space(6.0);
+        if ui.button("Добавить процесс").clicked() {
+            self.state.config.target_processes.push(TargetProcess::new(""));
+        }
+
+        ui.add_space(4.0);
+        ui.colored_label(
+            egui::Color32::GRAY,
+            "Имя процесса ищется без учёта регистра. Заголовок — регулярное выражение. Оба поля можно не заполнять.",
+        );
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_draft(value: &str) -> KeyDraft {
+        KeyDraft {
+            action_type: ActionType::Text,
+            text: value.to_string(),
+            special_value: String::new(),
+            special_index: 0,
+            datetime_format: "%Y".to_string(),
+        }
+    }
+
+    #[test]
+    fn draft_without_content_stays_unassigned() {
+        let draft = KeyDraft::from_remapping(None);
+        assert_eq!(draft.action_type, ActionType::None);
+        assert_eq!(draft.to_remapping(), None);
+    }
+
+    #[test]
+    fn draft_reads_existing_remapping() {
+        let remapping = Remapping::SpecialChar {
+            value: "₽".to_string(),
+            label: None,
+        };
+        let draft = KeyDraft::from_remapping(Some(&remapping));
+        assert_eq!(draft.action_type, ActionType::SpecialChar);
+        assert_eq!(draft.special_value, "₽");
+        assert!(special_chars::CATALOG
+            .iter()
+            .any(|item| item.value == "₽"));
+    }
+
+    #[test]
+    fn datetime_draft_starts_empty_until_type_is_chosen() {
+        let draft = KeyDraft::new();
+        assert_eq!(draft.action_type, ActionType::None);
+        assert!(draft.datetime_format.is_empty());
+        assert!(datetime::format_now(KeyDraft::default_datetime_format()).is_ok());
+    }
+
+    #[test]
+    fn normalize_infers_type_from_filled_field() {
+        let mut draft = KeyDraft::new();
+        draft.text = "набор".to_string();
+        draft.normalize();
+        assert_eq!(draft.action_type, ActionType::Text);
+
+        let mut draft = KeyDraft::new();
+        draft.normalize();
+        assert_eq!(draft.action_type, ActionType::None);
+        assert_eq!(draft.to_remapping(), None);
+
+        let mut draft = KeyDraft::new();
+        draft.action_type = ActionType::Text;
+        draft.special_value = "₽".to_string();
+        draft.normalize();
+        assert_eq!(draft.action_type, ActionType::Text);
+    }
+
+    #[test]
+    fn empty_text_is_not_saved_as_remapping() {
+        let mut draft = text_draft("   ");
+        assert_eq!(draft.to_remapping(), None);
+        draft.text = "Здравствуйте!".to_string();
+        assert_eq!(
+            draft.to_remapping(),
+            Some(Remapping::Text {
+                value: "Здравствуйте!".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn special_char_and_datetime_drafts_produce_remappings() {
+        let mut draft = KeyDraft::new();
+
+        draft.action_type = ActionType::SpecialChar;
+        assert_eq!(draft.to_remapping(), None);
+        draft.special_value = "₽".to_string();
+        assert_eq!(
+            draft.to_remapping(),
+            Some(Remapping::SpecialChar {
+                value: "₽".to_string(),
+                label: None,
+            })
+        );
+
+        draft.action_type = ActionType::DateTime;
+        draft.datetime_format = "  ".to_string();
+        assert_eq!(draft.to_remapping(), None);
+        draft.datetime_format = "%d.%m.%Y".to_string();
+        assert_eq!(
+            draft.to_remapping(),
+            Some(Remapping::DateTime {
+                format: "%d.%m.%Y".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn apply_draft_writes_and_clears_remapping() {
+        let mut state = AppState::new(Config::default());
+        let key = KeyId::F1;
+
+        state.drafts[AppState::draft_slot(key)] = Some(text_draft("первый"));
+        state.apply_draft(key);
+        assert_eq!(
+            state.config.remappings.get(&key),
+            Some(&Remapping::Text {
+                value: "первый".to_string()
+            })
+        );
+
+        state.drafts[AppState::draft_slot(key)] = Some(text_draft("   "));
+        state.apply_draft(key);
+        assert!(!state.config.remappings.contains_key(&key));
+    }
+
+    #[test]
+    fn switch_between_keys_keeps_typed_text() {
+        let mut state = AppState::new(Config::default());
+        state.selected_key = Some(KeyId::F1);
+
+        // Пользователь печатает в отредактированной клавише: черновик живёт
+        // в AppState между кадрами, а не создаётся заново на каждое нажатие.
+        state.draft_mut(KeyId::F1).text = "набор".to_string();
+
+        // Имитация переключения: черновик F1 применяется до ухода с клавиши.
+        state.apply_draft(KeyId::F1);
+        state.selected_key = Some(KeyId::F2);
+
+        assert_eq!(
+            state.config.remappings.get(&KeyId::F1),
+            Some(&Remapping::Text {
+                value: "набор".to_string()
+            })
+        );
+        assert!(!state.config.remappings.contains_key(&KeyId::F2));
+    }
+
+    #[test]
+    fn save_writes_valid_config_to_disk() {
+        let dir = std::env::temp_dir().join("keyremapper-gui-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        let mut state = AppState::new(Config::default());
+        state.drafts[AppState::draft_slot(KeyId::F1)] = Some(text_draft("текст"));
+        state.apply_draft(KeyId::F1);
+        state.config.target_processes.push(TargetProcess::new("notepad.exe"));
+        state.save(&path);
+
+        assert!(state.status.as_ref().is_some_and(|(ok, _)| *ok));
+        let saved = Config::load(&path).expect("конфиг должен загружаться");
+        assert_eq!(saved.remappings.len(), 1);
+        assert_eq!(saved.target_processes.len(), 1);
+    }
+
+    #[test]
+    fn save_reports_invalid_config() {
+        let dir = std::env::temp_dir().join("keyremapper-gui-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("invalid.json");
+
+        let mut state = AppState::new(Config::default());
+        state.config.target_processes.push(TargetProcess::new("   "));
+        state.save(&path);
+
+        assert!(state.status.as_ref().is_some_and(|(ok, _)| !*ok));
+    }
+}

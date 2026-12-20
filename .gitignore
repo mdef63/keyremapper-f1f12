@@ -1,0 +1,29 @@
+# Артефакты сборки
+/target/
+**/*.rs.bk
+
+# Исполняемые файлы
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Конфигурация и логи (создаются при запуске)
+config.json
+config-*.json
+*.log
+
+# Временные файлы
+*.tmp
+*.bak
+*~
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ОС
+.DS_Store
+Thumbs.db
