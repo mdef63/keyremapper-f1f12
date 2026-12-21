@@ -8,6 +8,11 @@ use eframe::egui;
 use crate::config::{Config, Hotstring, KeyId, MAX_DELAY_MS, Remapping, Settings, Step, StepKey, TargetProcess, Theme};
 use crate::{datetime, special_chars};
 
+/// Фирменный акцентный цвет — совпадает со значком трея (#3B82F6).
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
+/// Мягкий акцентный фон выделенной строки (светлая тема).
+const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(219, 234, 254);
+
 /// Тип действия, выбранное в редакторе. Отделяется от `Remapping`,
 /// чтобы пользователь мог начать настройку до ввода значений.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +88,7 @@ impl StepKind {
 }
 
 /// Промежуточное состояние одного шага последовательности.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct StepDraft {
     kind: StepKind,
     text: String,
@@ -179,7 +184,7 @@ impl StepDraft {
 ///
 /// Хранится отдельно от `Config`, чтобы незавершённые правки не ломали
 /// валидацию при переключении между клавишами.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct KeyDraft {
     action_type: ActionType,
     text: String,
@@ -304,17 +309,41 @@ struct AppState {
     drafts: Vec<Option<KeyDraft>>,
     status: Option<(bool, String)>,
     autostart: bool,
+    confirm_close: bool,
+    /// Сериализованная конфигурация в момент последнего сохранения/загрузки —
+    /// для определения несохранённых изменений.
+    saved_config: String,
 }
 
 impl AppState {
     fn new(config: Config) -> Self {
+        let saved_config = serde_json::to_string(&config).unwrap_or_default();
         Self {
             config,
             selected_key: None,
             drafts: vec![None; KeyId::ALL.len()],
             status: None,
             autostart: crate::autostart::is_registered().unwrap_or(false),
+            confirm_close: false,
+            saved_config,
         }
+    }
+
+    /// Есть ли несохранённые изменения: конфигурация отличается от сохранённой
+    /// или черновик клавиши расходится с тем, что следует из конфигурации.
+    fn is_dirty(&self) -> bool {
+        if serde_json::to_string(&self.config).ok().as_deref() != Some(self.saved_config.as_str()) {
+            return true;
+        }
+        for (index, key) in KeyId::ALL.iter().enumerate() {
+            if let Some(draft) = &self.drafts[index] {
+                let derived = KeyDraft::from_remapping(self.config.remappings.get(key));
+                if *draft != derived {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn draft_slot(key: KeyId) -> usize {
@@ -352,7 +381,10 @@ impl AppState {
             !hotstring.trigger.trim().is_empty() || !hotstring.value.trim().is_empty()
         });
         match self.config.validate().and_then(|()| Config::save_atomic(path, &self.config)) {
-            Ok(()) => self.status = Some((true, "Конфигурация сохранена".to_string())),
+            Ok(()) => {
+                self.saved_config = serde_json::to_string(&self.config).unwrap_or_default();
+                self.status = Some((true, "Конфигурация сохранена".to_string()));
+            }
             Err(err) => self.status = Some((false, format!("Не сохранено: {err:#}"))),
         }
     }
@@ -361,11 +393,24 @@ impl AppState {
 /// Запускает GUI-окно настройки.
 pub fn run(config: Config, config_path: std::path::PathBuf) -> eframe::Result<()> {
     let theme = config.settings.theme;
+    let dark = crate::theme::resolve(theme) == Some(true);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960.0, 680.0])
+        .with_min_inner_size([760.0, 520.0])
+        .with_title("KeyRemapper — Настройка");
+    #[cfg(windows)]
+    {
+        // Та же «F»-капсула, что и в трее.
+        let (width, height, rgba) = crate::tray::icon_rgba();
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width,
+            height,
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 680.0])
-            .with_min_inner_size([760.0, 520.0])
-            .with_title("KeyRemapper — Настройка"),
+        viewport,
         ..Default::default()
     };
 
@@ -373,12 +418,85 @@ pub fn run(config: Config, config_path: std::path::PathBuf) -> eframe::Result<()
         "KeyRemapper",
         options,
         Box::new(move |cc| {
-            if crate::theme::resolve(theme) == Some(true) {
-                cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            }
+            cc.egui_ctx.set_visuals(styled_visuals(dark));
+            cc.egui_ctx.style_mut(|style| {
+                style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+            });
             Box::new(GuiApp::new(config, config_path.clone()))
         }),
     )
+}
+
+/// Единый визуальный стиль окна: скругления, акцентный цвет, интервалы.
+fn styled_visuals(dark: bool) -> egui::Visuals {
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.window_rounding = egui::Rounding::same(10.0);
+    visuals.menu_rounding = egui::Rounding::same(8.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+    visuals.selection.stroke = egui::Stroke::NONE;
+    if !dark {
+        // Выделенные строки списков — мягкий акцент (тёмный текст читаем).
+        visuals.selection.bg_fill = ACCENT_SOFT;
+    }
+    visuals.hyperlink_color = ACCENT;
+    visuals
+}
+
+/// Кнопка главного действия: залитая акцентным цветом.
+fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let button = egui::Button::new(egui::RichText::new(text)
+        .color(egui::Color32::WHITE)
+        .strong())
+    .fill(ACCENT);
+    ui.add(button)
+}
+
+/// Короткая подпись действия для списка клавиш.
+fn remapping_badge(remapping: &Remapping) -> String {
+    match remapping {
+        Remapping::Text { value } => {
+            let first_line = value
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("");
+            let mut badge: String = first_line.chars().take(12).collect();
+            if first_line.chars().count() > 12 {
+                badge.push('…');
+            }
+            if badge.is_empty() {
+                "текст".to_string()
+            } else {
+                badge
+            }
+        }
+        Remapping::SpecialChar { value, .. } => value.clone(),
+        Remapping::DateTime { .. } => "дата/время".to_string(),
+        Remapping::Sequence { steps } => plural_steps(steps.len()),
+    }
+}
+
+/// Русская форма множественного числа для шагов последовательности.
+fn plural_steps(n: usize) -> String {
+    let mod100 = n % 100;
+    let mod10 = n % 10;
+    let form = if (11..=14).contains(&mod100) {
+        "шагов"
+    } else if mod10 == 1 {
+        "шаг"
+    } else if (2..=4).contains(&mod10) {
+        "шага"
+    } else {
+        "шагов"
+    };
+    format!("{n} {form}")
 }
 
 struct GuiApp {
@@ -482,15 +600,28 @@ fn spawn_interception(config_path: &std::path::Path) -> anyhow::Result<()> {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Ctrl+S — быстрое сохранение.
+        if ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command) {
+            let path = self.config_path.clone();
+            self.state.save(&path);
+        }
+
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            let dirty = self.state.is_dirty();
             ui.horizontal(|ui| {
                 ui.heading("KeyRemapper");
                 ui.separator();
-                ui.label(format!("{}", self.state.config.remappings.len()));
-                ui.label("клавиш настроено");
+                ui.weak(format!(
+                    "{} клавиш настроено",
+                    self.state.config.remappings.len()
+                ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Закрыть").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if dirty {
+                            self.state.confirm_close = true;
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                     if ui.button("Экспорт…").clicked() {
                         self.export_current();
@@ -498,11 +629,12 @@ impl eframe::App for GuiApp {
                     if ui.button("Импорт…").clicked() {
                         self.import_from_dialog();
                     }
-                    if ui.button("Сохранить").clicked() {
+                    let save_label = if dirty { "Сохранить •" } else { "Сохранить" };
+                    if ui.button(save_label).clicked() {
                         let path = self.config_path.clone();
                         self.state.save(&path);
                     }
-                    if ui.button("Сохранить и запустить перехват").clicked() {
+                    if primary_button(ui, "Сохранить и запустить перехват").clicked() {
                         let path = self.config_path.clone();
                         self.state.save(&path);
                         if self.state.status.as_ref().is_some_and(|(ok, _)| *ok) {
@@ -514,21 +646,31 @@ impl eframe::App for GuiApp {
                     }
                 });
             });
+        });
 
-            ui.small(format!(
-                "Файл: {}",
-                self.config_path.display()
-            ));
-
-            if let Some((ok, message)) = &self.state.status {
-                let color = if *ok { egui::Color32::GREEN } else { egui::Color32::LIGHT_RED };
-                ui.colored_label(color, message);
-            }
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some((ok, message)) = &self.state.status {
+                    let (symbol, color) = if *ok {
+                        ("✔", egui::Color32::GREEN)
+                    } else {
+                        ("✘", egui::Color32::LIGHT_RED)
+                    };
+                    ui.colored_label(color, symbol);
+                    ui.label(message);
+                } else if self.state.is_dirty() {
+                    ui.colored_label(egui::Color32::from_rgb(245, 158, 11), "●");
+                    ui.label("Есть несохранённые изменения");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(format!("Файл: {}", self.config_path.display()));
+                });
+            });
         });
 
         egui::SidePanel::left("keys_panel")
             .resizable(false)
-            .default_width(210.0)
+            .default_width(230.0)
             .show(ctx, |ui| {
                 ui.heading("Клавиши");
                 ui.add_space(4.0);
@@ -536,23 +678,20 @@ impl eframe::App for GuiApp {
                 let previous = self.state.selected_key;
                 let mut selection = previous;
 
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for key in KeyId::ALL {
-                            let is_selected = selection == Some(key);
-                            let has_mapping = self.state.config.remappings.contains_key(&key);
-
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(is_selected, format!("{key}")).clicked() {
-                                    selection = Some(key);
-                                }
-                                if has_mapping {
-                                    ui.colored_label(egui::Color32::GREEN, "●");
-                                }
-                            });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for key in KeyId::ALL {
+                        let is_selected = selection == Some(key);
+                        let text = match self.state.config.remappings.get(&key) {
+                            Some(remapping) => {
+                                egui::RichText::new(format!("{key} · {}", remapping_badge(remapping)))
+                            }
+                            None => egui::RichText::new(format!("{key}")).weak(),
+                        };
+                        if ui.selectable_label(is_selected, text).clicked() {
+                            selection = Some(key);
                         }
-                    });
+                    }
+                });
 
                 // При смене клавиши черновик предыдущей применяется, иначе
                 // введённый текст потерялся бы при переходе к другой клавише.
@@ -706,29 +845,73 @@ impl eframe::App for GuiApp {
                 ui.add_space(8.0);
                 ui.colored_label(
                     egui::Color32::GRAY,
-                    "Ctrl+Shift+F12 — включить/выключить перехват во время работы программы.",
+                    "Ctrl+Shift+F12 — включить/выключить перехват во время работы программы.\nCtrl+S — сохранить конфигурацию.",
                 );
                 return;
             };
 
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.draw_key_editor(ui, key);
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-                self.draw_target_processes(ui);
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-                self.draw_hotstrings(ui);
+                let style = ui.style().clone();
+                egui::Frame::group(&style)
+                    .inner_margin(egui::Margin::same(14.0))
+                    .rounding(egui::Rounding::same(10.0))
+                    .show(ui, |ui| self.draw_key_editor(ui, key));
+                ui.add_space(12.0);
+                egui::Frame::group(&style)
+                    .inner_margin(egui::Margin::same(14.0))
+                    .rounding(egui::Rounding::same(10.0))
+                    .show(ui, |ui| self.draw_target_processes(ui));
+                ui.add_space(12.0);
+                egui::Frame::group(&style)
+                    .inner_margin(egui::Margin::same(14.0))
+                    .rounding(egui::Rounding::same(10.0))
+                    .show(ui, |ui| self.draw_hotstrings(ui));
             });
         });
+
+        if self.state.confirm_close {
+            self.draw_close_confirmation(ctx);
+        }
 
         ctx.request_repaint();
     }
 }
 
 impl GuiApp {
+    /// Диалог «Несохранённые изменения» перед закрытием окна.
+    fn draw_close_confirmation(&mut self, ctx: &egui::Context) {
+        let mut decision: Option<bool> = None;
+        egui::Window::new("Несохранённые изменения")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Есть несохранённые изменения. Сохранить перед закрытием?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Сохранить и закрыть").clicked() {
+                        let path = self.config_path.clone();
+                        self.state.save(&path);
+                        // При ошибке окно остаётся открыто — причина видна
+                        // в статус-баре.
+                        if self.state.status.as_ref().is_some_and(|(ok, _)| *ok) {
+                            decision = Some(true);
+                        }
+                    }
+                    if ui.button("Закрыть без сохранения").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("Отмена").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if let Some(close) = decision {
+            self.state.confirm_close = false;
+            if close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
     fn draw_key_editor(&mut self, ui: &mut egui::Ui, key: KeyId) {
         ui.horizontal(|ui| {
             ui.heading(format!("Клавиша {key}"));
@@ -1377,6 +1560,82 @@ mod tests {
         let saved = Config::load(&path).expect("конфиг должен загружаться");
         assert_eq!(saved.hotstrings.len(), 1);
         assert_eq!(saved.hotstrings[0].trigger, ";д");
+    }
+
+    #[test]
+    fn badges_describe_remappings() {
+        let special = Remapping::SpecialChar {
+            value: "₽".to_string(),
+            label: None,
+        };
+        assert_eq!(remapping_badge(&special), "₽");
+        let datetime = Remapping::DateTime {
+            format: "%d.%m.%Y".to_string(),
+        };
+        assert_eq!(remapping_badge(&datetime), "дата/время");
+
+        let long_text = Remapping::Text {
+            value: "  \nочень длинная первая строка\nвторая".to_string(),
+        };
+        assert_eq!(remapping_badge(&long_text), "очень длинна…");
+
+        let sequence = Remapping::Sequence {
+            steps: vec![Step::Key { key: StepKey::Tab }, Step::Key { key: StepKey::Enter }],
+        };
+        assert_eq!(remapping_badge(&sequence), "2 шага");
+    }
+
+    #[test]
+    fn plural_steps_uses_russian_forms() {
+        assert_eq!(plural_steps(1), "1 шаг");
+        assert_eq!(plural_steps(2), "2 шага");
+        assert_eq!(plural_steps(5), "5 шагов");
+        assert_eq!(plural_steps(11), "11 шагов");
+        assert_eq!(plural_steps(21), "21 шаг");
+        assert_eq!(plural_steps(111), "111 шагов");
+    }
+
+    #[test]
+    fn styled_visuals_apply_accent_and_rounding() {
+        let light = styled_visuals(false);
+        assert_eq!(light.selection.bg_fill, ACCENT_SOFT);
+        assert_eq!(light.hyperlink_color, ACCENT);
+        assert_eq!(light.window_rounding, egui::Rounding::same(10.0));
+
+        let dark = styled_visuals(true);
+        assert_ne!(dark.selection.bg_fill, ACCENT_SOFT);
+        assert_eq!(dark.hyperlink_color, ACCENT);
+    }
+
+    #[test]
+    fn dirty_tracking_detects_config_and_draft_changes() {
+        let dir = std::env::temp_dir().join(format!("keyremapper-gui-dirty-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        let mut state = AppState::new(Config::default());
+        assert!(!state.is_dirty());
+
+        // Выбор клавиши без правок — не «грязно».
+        state.selected_key = Some(KeyId::F1);
+        state.draft_mut(KeyId::F1);
+        assert!(!state.is_dirty());
+
+        // Правка черновика — грязно.
+        let draft = state.draft_mut(KeyId::F1);
+        draft.action_type = ActionType::Text;
+        draft.text = "привет".to_string();
+        assert!(state.is_dirty());
+
+        // Применение черновика меняет конфигурацию — всё ещё грязно (не сохранено).
+        state.apply_draft(KeyId::F1);
+        assert!(state.is_dirty());
+
+        // После сохранения — чисто.
+        state.save(&path);
+        assert!(!state.is_dirty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

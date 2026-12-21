@@ -344,6 +344,24 @@ fn icon_pixel(x: i32, y: i32) -> Option<[u8; 4]> {
     Some(CAP_COLOR)
 }
 
+/// Значок как RGBA-пиксели сверху-вниз — для иконки окна GUI.
+/// Возвращает (ширина, высота, буфер).
+pub fn icon_rgba() -> (u32, u32, Vec<u8>) {
+    let mut rgba = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let index = ((y * ICON_SIZE) + x) as usize * 4;
+            if let Some([b, g, r, a]) = icon_pixel(x, y) {
+                rgba[index] = r;
+                rgba[index + 1] = g;
+                rgba[index + 2] = b;
+                rgba[index + 3] = a;
+            }
+        }
+    }
+    (ICON_SIZE as u32, ICON_SIZE as u32, rgba)
+}
+
 /// Принадлежит ли точка скруглённому прямоугольнику «клавиши».
 fn in_cap(x: i32, y: i32) -> bool {
     let lo = CAP_MARGIN;
@@ -475,6 +493,22 @@ mod tests {
         assert_eq!(icon_pixel(27, 16), Some(CAP_COLOR));
         // Пиксель растра буквы — белый.
         assert_eq!(icon_pixel(8, 5), Some(GLYPH_COLOR));
+    }
+
+    #[test]
+    fn icon_rgba_converts_bgra_and_orders_top_down() {
+        let (width, height, rgba) = icon_rgba();
+        assert_eq!((width, height), (ICON_SIZE as u32, ICON_SIZE as u32));
+        assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
+
+        // Угол — прозрачный.
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // Пиксель (27, 16) — цвет клавиши: BGRA [0xF6,0x82,0x3B] → RGBA #3B82F6.
+        let index = ((16 * ICON_SIZE) + 27) as usize * 4;
+        assert_eq!(&rgba[index..index + 4], &[0x3B, 0x82, 0xF6, 0xFF]);
+        // Пиксель растра буквы — белый.
+        let index = ((5 * ICON_SIZE) + 8) as usize * 4;
+        assert_eq!(&rgba[index..index + 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
     }
 
     #[test]
