@@ -12,12 +12,10 @@ mod settings;
 use eframe::egui;
 
 use crate::config::{Config, KeyId, LoadOutcome};
-use crate::ui_style::{apply_theme, card, keycap, primary_button, tokens};
-
-/// Жёлтый для предупреждений живой проверки автозамены.
-const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
-/// Красный для ошибок живой проверки автозамены.
-const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
+use crate::ui_style::{
+    apply_theme, card, keycap, muted, primary_button, semibold, success_label, tokens,
+    warning_label,
+};
 
 /// Активная вкладка центральной панели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -689,6 +687,31 @@ impl eframe::App for GuiApp {
             }
         }
 
+        // Ctrl+= / Ctrl+- / Ctrl+0 — масштаб интерфейса (0.8–1.6, шаг 0.1;
+        // Ctrl+0 — сброс до 100%). Масштаб живёт до перезапуска, в конфиг не пишется.
+        // Ввод читаем сначала, затем применяем масштаб: ctx.set_zoom_factor нельзя
+        // вызывать внутри ctx.input (вложенная запись во внутреннее состояние).
+        let (command, equals, minus, zero) = ctx.input(|i| {
+            (
+                i.modifiers.command,
+                i.key_pressed(egui::Key::Equals),
+                i.key_pressed(egui::Key::Minus),
+                i.key_pressed(egui::Key::Num0),
+            )
+        });
+        if command && (equals || minus || zero) {
+            let current = ctx.zoom_factor();
+            let next = if equals {
+                (current + 0.1).clamp(0.8, 1.6)
+            } else if minus {
+                (current - 0.1).clamp(0.8, 1.6)
+            } else {
+                1.0
+            };
+            ctx.set_zoom_factor(next);
+            ctx.request_repaint();
+        }
+
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             let dirty = self.state.is_dirty();
             let interception_running = crate::single_instance::is_running();
@@ -720,13 +743,13 @@ impl eframe::App for GuiApp {
                     }
                     // Если перехват уже работает, второй экземпляр не стартует
                     // (защита от двух экземпляров) — кнопка неактивна.
-                    let accent = tokens(self.dark).accent;
+                    let t = tokens(self.dark);
                     let launch_button = egui::Button::new(
                         egui::RichText::new("Сохранить и запустить перехват")
-                            .color(egui::Color32::WHITE)
-                            .strong(),
+                            .font(semibold(14.5))
+                            .color(t.on_accent),
                     )
-                    .fill(accent);
+                    .fill(t.accent_fill);
                     let launch = ui.add_enabled(!interception_running, launch_button);
                     let launch = if interception_running {
                         launch.on_hover_text(
@@ -808,18 +831,18 @@ impl eframe::App for GuiApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if crate::single_instance::is_running() {
-                    ui.colored_label(egui::Color32::GREEN, "●");
+                    success_label(ui, "●");
                     ui.label("Перехват: запущен");
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, "●");
+                    muted(ui, "●");
                     ui.label("Перехват: остановлен");
                 }
                 if self.state.is_dirty() {
-                    ui.colored_label(WARNING_COLOR, "●");
+                    warning_label(ui, "●");
                     ui.label("Есть несохранённые изменения");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!("Файл: {}", self.active_path().display()));
+                    muted(ui, format!("Файл: {}", self.active_path().display()));
                 });
             });
         });
@@ -966,33 +989,24 @@ impl GuiApp {
         let Some((ok, message)) = &self.state.status else {
             return;
         };
-        let tokens = tokens(self.dark);
-        let color = if *ok { tokens.success } else { tokens.error };
+        let t = tokens(self.dark);
+        let color = if *ok { t.success } else { t.error };
         let symbol = if *ok { "✔" } else { "✘" };
-        let bg = if self.dark {
-            egui::Color32::from_rgba_unmultiplied(32, 32, 36, 235)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240)
-        };
-        let text_color = if self.dark {
-            egui::Color32::from_rgb(230, 230, 235)
-        } else {
-            egui::Color32::from_rgb(30, 30, 34)
-        };
         egui::Area::new(egui::Id::new("toast"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 84.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let style = ui.style().clone();
+                // Фон — surface, текст — text; рамку даёт Frame::group (border).
                 egui::Frame::group(&style)
-                    .fill(bg)
+                    .fill(t.surface)
                     .rounding(egui::Rounding::same(10.0))
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
                         ui.set_max_width(420.0);
                         ui.horizontal_top(|ui| {
                             ui.colored_label(color, egui::RichText::new(symbol).size(14.0));
-                            ui.label(egui::RichText::new(message).color(text_color));
+                            ui.label(egui::RichText::new(message).color(t.text));
                         });
                     });
             });

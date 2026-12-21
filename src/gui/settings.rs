@@ -4,8 +4,7 @@ use eframe::egui;
 
 use crate::config::{MAX_PRE_INSERT_DELAY_MS, Settings, Theme};
 use crate::hotkey::parse_hotkey;
-use crate::ui_style::{apply_theme, card, section_header};
-use super::ERROR_COLOR;
+use crate::ui_style::{apply_theme, card, error_label, hint, muted, section_header};
 
 impl super::GuiApp {
     /// Вкладка «Параметры»: оформление, система, ввод и форматы.
@@ -63,7 +62,8 @@ impl super::GuiApp {
                     }
                 }
             }
-            ui.small(
+            hint(
+                ui,
                 "Тема применяется сразу; сохраняется автоматически, только если нет других несохранённых правок",
             );
         });
@@ -113,7 +113,7 @@ impl super::GuiApp {
                     }
                 }
             }
-            ui.small("Программа будет запускаться при входе в систему (тихо, в трей)");
+            hint(ui, "Программа будет запускаться при входе в систему (тихо, в трей)");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Горячая клавиша переключения:");
@@ -131,10 +131,10 @@ impl super::GuiApp {
             });
             match parse_hotkey(self.state.config.settings.toggle_hotkey.trim()) {
                 Ok(spec) => {
-                    ui.weak(format!("Включение/выключение перехвата: {}", spec.label()));
+                    muted(ui, format!("Включение/выключение перехвата: {}", spec.label()));
                 }
                 Err(err) => {
-                    ui.colored_label(ERROR_COLOR, format!("Неверная горячая клавиша: {err}"));
+                    error_label(ui, format!("Неверная горячая клавиша: {err}"));
                 }
             }
             ui.add_space(4.0);
@@ -164,7 +164,7 @@ impl super::GuiApp {
             {
                 self.state.config.settings.typing_delay_ms = delay.clamp(0, 500) as u64;
             }
-            ui.small("Задержка печати между клавишами (0 = без задержки)");
+            hint(ui, "Задержка печати между клавишами (0 = без задержки)");
             ui.add_space(6.0);
             let mut pre_delay = self.state.config.settings.pre_insert_delay_ms as i64;
             if ui
@@ -178,7 +178,7 @@ impl super::GuiApp {
                 self.state.config.settings.pre_insert_delay_ms =
                     pre_delay.clamp(0, MAX_PRE_INSERT_DELAY_MS as i64) as u64;
             }
-            ui.small("Пауза после нажатия, чтобы окно успело получить фокус (0 = без паузы)");
+            hint(ui, "Пауза после нажатия, чтобы окно успело получить фокус (0 = без паузы)");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Формат даты:");
@@ -209,8 +209,8 @@ impl super::GuiApp {
                 }
             });
             ui.add_space(4.0);
-            ui.colored_label(
-                egui::Color32::GRAY,
+            hint(
+                ui,
                 "В текстах и автозамене: %DATE% — дата, %TIME% — время, %CLIPBOARD% — буфер обмена, %SELECTION% — выделенный текст, %% — знак %.\nФормат можно задать на месте: %DATE:%d.%m.%Y%, %TIME:%H:%M% (внутри формата % не экранируется).",
             );
         });

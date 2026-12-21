@@ -3,13 +3,14 @@
 use eframe::egui;
 
 use crate::config::Hotstring;
-use super::{ERROR_COLOR, PendingDelete, WARNING_COLOR};
+use crate::ui_style::{error_label, hint, muted, warning_label};
+use super::PendingDelete;
 
 impl super::GuiApp {
     pub(super) fn draw_hotstrings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Автозамена при наборе");
-        ui.colored_label(
-            egui::Color32::GRAY,
+        hint(
+            ui,
             "Напечатали триггер и разделитель (пробел, знак препинания, Enter) — триггер заменяется текстом.",
         );
         ui.add_space(6.0);
@@ -51,7 +52,7 @@ impl super::GuiApp {
                     .hint_text("триггер или значение")
                     .desired_width(160.0),
             );
-            ui.weak(format!("Найдено: {} из {}", matched.len(), total));
+            muted(ui, format!("Найдено: {} из {}", matched.len(), total));
         });
         ui.add_space(4.0);
 
@@ -74,20 +75,20 @@ impl super::GuiApp {
                     // Живая проверка: предупреждения не блокируют редактирование,
                     // но помогают заметить проблему до сохранения.
                     if trigger.trim().is_empty() && !value.trim().is_empty() {
-                        ui.colored_label(
-                            WARNING_COLOR,
+                        warning_label(
+                            ui,
                             "⚠ Триггер пуст — заполните его или удалите строку",
                         );
                     }
                     if !trigger.trim().is_empty() && trigger.chars().any(char::is_whitespace) {
-                        ui.colored_label(ERROR_COLOR, "⚠ Триггер не должен содержать пробелы");
+                        error_label(ui, "⚠ Триггер не должен содержать пробелы");
                     }
                     if !trigger.trim().is_empty() && value.trim().is_empty() {
-                        ui.colored_label(WARNING_COLOR, "⚠ Значение пустое");
+                        warning_label(ui, "⚠ Значение пустое");
                     }
                     if duplicate {
-                        ui.colored_label(
-                            ERROR_COLOR,
+                        error_label(
+                            ui,
                             "⚠ Повторяющийся триггер (регистр не учитывается)",
                         );
                     }
@@ -124,8 +125,8 @@ impl super::GuiApp {
                     if !value.trim().is_empty() {
                         let expanded = crate::placeholders::expand(&value, &settings);
                         let truncated: String = expanded.chars().take(100).collect();
-                        ui.colored_label(
-                            egui::Color32::GRAY,
+                        hint(
+                            ui,
                             format!("Предпросмотр: {truncated}"),
                         );
                     }
@@ -161,8 +162,8 @@ impl super::GuiApp {
         }
 
         ui.add_space(4.0);
-        ui.colored_label(
-            egui::Color32::GRAY,
+        hint(
+            ui,
             "Триггер — без пробелов, регистр не учитывается. Начинайте со спецсимвола (;договор), чтобы замены не срабатывали внутри обычных слов. Разделитель повторится после вставленного текста.",
         );
 

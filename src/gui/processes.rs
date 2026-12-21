@@ -4,6 +4,7 @@
 use eframe::egui;
 
 use crate::config::TargetProcess;
+use crate::ui_style::{error_label, hint, muted};
 use super::PendingDelete;
 
 impl super::GuiApp {
@@ -44,15 +45,15 @@ impl super::GuiApp {
         });
 
         ui.add_space(4.0);
-        ui.colored_label(
-            egui::Color32::GRAY,
+        hint(
+            ui,
             "Имя процесса ищется без учёта регистра. Путь и заголовок (Regex) можно не заполнять.",
         );
 
         ui.add_space(12.0);
         ui.heading("Исключённые процессы");
-        ui.colored_label(
-            egui::Color32::GRAY,
+        hint(
+            ui,
             "Исключение важнее фильтра: нажатия в окнах исключённых процессов игнорируются,\nдаже если процесс совпадает с целевым.",
         );
         ui.add_space(2.0);
@@ -124,7 +125,7 @@ impl super::GuiApp {
                             .iter()
                             .filter_map(|filter| filter.name.as_deref().map(|n| n.to_lowercase()))
                             .collect();
-                        ui.weak(format!("Процессов в списке: {}", entries.len()));
+                        muted(ui, format!("Процессов в списке: {}", entries.len()));
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -152,10 +153,7 @@ impl super::GuiApp {
                                             .min_size(egui::vec2(360.0, 0.0)),
                                         );
                                         if already {
-                                            ui.colored_label(
-                                                egui::Color32::GRAY,
-                                                "уже добавлен",
-                                            );
+                                            muted(ui, "уже добавлен");
                                         } else if response.clicked() {
                                             picked = Some((entry.name.clone(), entry.path.clone()));
                                             close = true;
@@ -165,13 +163,13 @@ impl super::GuiApp {
                             });
                     }
                     Some(Err(err)) => {
-                        ui.colored_label(
-                            egui::Color32::LIGHT_RED,
+                        error_label(
+                            ui,
                             format!("Не удалось получить список процессов: {err}"),
                         );
                     }
                     None => {
-                        ui.colored_label(egui::Color32::GRAY, "Список не загружен");
+                        muted(ui, "Список не загружен");
                     }
                 }
                 ui.add_space(6.0);

@@ -6,7 +6,10 @@ use crate::config::{
     hotkey_label, is_key_enabled, HotkeyKey, KeyId, MAX_DELAY_MS, Modifier, Remapping, Step,
 };
 use crate::input::Action;
-use crate::ui_style::{card, chip, keycap, primary_button, section_header, tokens};
+use crate::ui_style::{
+    card, chip, error_label, hint, info_label, keycap, muted, primary_button, section_header,
+    success_label, tokens,
+};
 use crate::{datetime, special_chars};
 use super::Tab;
 
@@ -449,7 +452,7 @@ impl super::GuiApp {
         let enabled_toggled = ui.checkbox(&mut key_enabled, "Клавиша включена").changed();
         let enabled_value = key_enabled;
         if !enabled_value {
-            ui.weak("Клавиша отключена: нажатия проходят как обычно, назначение сохранено");
+            muted(ui, "Клавиша отключена: нажатия проходят как обычно, назначение сохранено");
         }
         ui.add_space(4.0);
 
@@ -482,7 +485,7 @@ impl super::GuiApp {
 
             match draft.action_type {
                 ActionType::None => {
-                    ui.colored_label(egui::Color32::GRAY, "Клавиша будет работать как обычно.");
+                    muted(ui, "Клавиша будет работать как обычно.");
                 }
                 ActionType::Text => {
                     ui.label("Текст, который вставляется при нажатии:");
@@ -491,13 +494,13 @@ impl super::GuiApp {
                     }
                     let lines = draft.text.lines().count();
                     let chars = draft.text.chars().count();
-                    ui.small(if lines <= 1 {
+                    hint(ui, if lines <= 1 {
                         format!("Символов: {chars}")
                     } else {
                         format!("Строк: {lines}, символов: {chars}")
                     });
-                    ui.colored_label(
-                        egui::Color32::GRAY,
+                    hint(
+                        ui,
                         "Можно использовать подстановки: %DATE%, %TIME%, %CLIPBOARD%, %SELECTION% (выделенный текст), формат на месте: %DATE:%d.%m.%Y%.",
                     );
                     if !draft.text.trim().is_empty() {
@@ -526,7 +529,7 @@ impl super::GuiApp {
                         .map(|(index, _)| index)
                         .collect();
                     if matched.is_empty() {
-                        ui.colored_label(egui::Color32::GRAY, "Ничего не найдено");
+                        muted(ui, "Ничего не найдено");
                     } else {
                         ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
@@ -569,14 +572,14 @@ impl super::GuiApp {
                     if !code.is_empty() {
                         match special_chars::parse_char_input(code) {
                             Ok(character) => {
-                                ui.colored_label(
-                                    egui::Color32::GREEN,
+                                success_label(
+                                    ui,
                                     format!("Будет вставлен символ: {character}"),
                                 );
                             }
                             Err(err) => {
-                                ui.colored_label(
-                                    egui::Color32::LIGHT_RED,
+                                error_label(
+                                    ui,
                                     format!("Неверный код: {err}"),
                                 );
                             }
@@ -595,8 +598,8 @@ impl super::GuiApp {
                             changed = true;
                         }
                     });
-                    ui.colored_label(
-                        egui::Color32::GRAY,
+                    muted(
+                        ui,
                         format!("Выбрано: {}", special_combo_text(&draft.special_value)),
                     );
                     if !draft.special_value.trim().is_empty() {
@@ -628,11 +631,11 @@ impl super::GuiApp {
 
                     match datetime::format_now(&draft.datetime_format) {
                         Ok(value) => {
-                            ui.colored_label(egui::Color32::LIGHT_BLUE, format!("Пример: {value}"));
+                            info_label(ui, format!("Пример: {value}"));
                             preview = Some(PreviewContent::Text(value));
                         }
                         Err(err) => {
-                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Неверный формат: {err}"));
+                            error_label(ui, format!("Неверный формат: {err}"));
                         }
                     }
                 }
@@ -718,14 +721,14 @@ impl super::GuiApp {
                                         if !step.datetime_format.trim().is_empty() {
                                             match datetime::format_now(&step.datetime_format) {
                                                 Ok(value) => {
-                                                    ui.colored_label(
-                                                        egui::Color32::LIGHT_BLUE,
+                                                    info_label(
+                                                        ui,
                                                         format!("Пример: {value}"),
                                                     );
                                                 }
                                                 Err(err) => {
-                                                    ui.colored_label(
-                                                        egui::Color32::LIGHT_RED,
+                                                    error_label(
+                                                        ui,
                                                         format!("Неверный формат: {err}"),
                                                     );
                                                 }
@@ -733,8 +736,8 @@ impl super::GuiApp {
                                         }
                                     }
                                     StepKind::Key => {
-                                        ui.colored_label(
-                                            egui::Color32::GRAY,
+                                        hint(
+                                            ui,
                                             "Клавиша нажимается без ввода текста.",
                                         );
                                         draw_key_combo(
@@ -745,8 +748,8 @@ impl super::GuiApp {
                                         );
                                     }
                                     StepKind::Hotkey => {
-                                        ui.colored_label(
-                                            egui::Color32::GRAY,
+                                        hint(
+                                            ui,
                                             "Сочетание клавиш в составе последовательности.",
                                         );
                                         draw_modifier_checkboxes(
@@ -811,8 +814,8 @@ impl super::GuiApp {
                     ui.label("Сочетание клавиш вместо нажатия самой клавиши (модификаторы необязательны):");
                     draw_modifier_checkboxes(ui, &mut draft.hotkey_modifiers, &mut changed);
                     draw_key_combo(ui, &mut draft.hotkey_key, &mut changed, "hotkey_key");
-                    ui.colored_label(
-                        egui::Color32::LIGHT_BLUE,
+                    info_label(
+                        ui,
                         format!("Предпросмотр: {}", hotkey_label(&draft.hotkey_modifiers, draft.hotkey_key)),
                     );
                 }
@@ -850,7 +853,7 @@ impl super::GuiApp {
             card(ui, |ui| {
                 section_header(ui, &format!("Клавиша {key}"), |ui| {
                     if configured {
-                        ui.colored_label(egui::Color32::GREEN, "● настроена");
+                        success_label(ui, "● настроена");
                     }
                 });
                 ui.add_space(4.0);
@@ -888,7 +891,7 @@ impl super::GuiApp {
             });
             ui.separator();
             if crate::single_instance::is_running() {
-                ui.colored_label(egui::Color32::GREEN, "Перехват: запущен");
+                success_label(ui, "Перехват: запущен");
             } else {
                 ui.label("Перехват: остановлен");
             }
@@ -924,8 +927,8 @@ impl super::GuiApp {
             crate::hotkey::parse_hotkey(self.state.config.settings.toggle_hotkey.trim())
                 .map(|spec| spec.label())
                 .unwrap_or_else(|_| self.state.config.settings.toggle_hotkey.clone());
-        ui.colored_label(
-            egui::Color32::GRAY,
+        hint(
+            ui,
             format!(
                 "{toggle_label} — включить/выключить перехват во время работы программы.\nCtrl+S — сохранить конфигурацию. Ctrl+Z / Ctrl+Shift+Z — отмена и повтор."
             ),
@@ -948,11 +951,11 @@ impl super::GuiApp {
                     });
                     ui.add_space(4.0);
                     let truncated: String = expanded.chars().take(200).collect();
-                    ui.label(egui::RichText::new(&truncated).monospace().size(13.0));
+                    ui.label(egui::RichText::new(&truncated).monospace());
                     if expanded.chars().count() > 200 {
-                        ui.small("…");
+                        hint(ui, "…");
                     }
-                    ui.small(format!(
+                    hint(ui, format!(
                         "Символов: {}, строк: {}",
                         expanded.chars().count(),
                         expanded.lines().count()
@@ -966,11 +969,11 @@ impl super::GuiApp {
                         }
                     });
                     ui.add_space(4.0);
-                    let accent = tokens(dark).accent;
+                    let accent = tokens(dark).accent_text;
                     ui.horizontal_wrapped(|ui| {
                         for (index, part) in parts.iter().enumerate() {
                             if index > 0 {
-                                ui.label(egui::RichText::new("→").weak());
+                                ui.label(egui::RichText::new("→").color(tokens(dark).text_muted));
                             }
                             chip(ui, part, accent);
                         }
@@ -984,8 +987,8 @@ impl super::GuiApp {
     pub(super) fn draw_check_tab(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             section_header(ui, "Проверка назначения клавиши", |_| {});
-            ui.colored_label(
-                egui::Color32::GRAY,
+            hint(
+                ui,
                 "Кнопка прогоняет назначение через рендеринг ввода и дописывает результат в поле ниже — без переключения в другое приложение.",
             );
             ui.add_space(6.0);
@@ -1002,7 +1005,7 @@ impl super::GuiApp {
                     }
                 }
                 if !any {
-                    ui.colored_label(egui::Color32::GRAY, "Клавиши ещё не настроены");
+                    muted(ui, "Клавиши ещё не настроены");
                 }
             });
 
@@ -1033,8 +1036,8 @@ impl super::GuiApp {
             let mut hotstring_input = std::mem::take(&mut self.check_hotstring_input);
             card(ui, |ui| {
                 section_header(ui, "Проверка автозамены", |_| {});
-                ui.colored_label(
-                    egui::Color32::GRAY,
+                hint(
+                    ui,
                     "Введите текст — движок прогонит его посимвольно, как при наборе, и покажет, сработал ли триггер.",
                 );
                 ui.add_space(4.0);
@@ -1045,7 +1048,7 @@ impl super::GuiApp {
                 );
                 ui.add_space(4.0);
                 if hotstring_input.trim().is_empty() {
-                    ui.colored_label(egui::Color32::GRAY, "Введите текст для проверки автозамены");
+                    muted(ui, "Введите текст для проверки автозамены");
                 } else {
                     let hotstrings = self.state.config.hotstrings.clone();
                     let mut engine = crate::hotstring::HotstringEngine::new();
@@ -1061,15 +1064,15 @@ impl super::GuiApp {
                         }
                     }
                     match outcome.and_then(|index| hotstrings.get(index)) {
-                        Some(hotstring) => ui.colored_label(
-                            egui::Color32::GREEN,
+                        Some(hotstring) => success_label(
+                            ui,
                             format!(
                                 "✔ Триггер «{}» сработал на разделителе «{delimiter}»: вставить «{}»",
                                 hotstring.trigger,
                                 hotstring.value.chars().take(60).collect::<String>()
                             ),
                         ),
-                        None => ui.colored_label(egui::Color32::GRAY, "Автозамена не сработала"),
+                        None => muted(ui, "Автозамена не сработала"),
                     };
                 }
             });

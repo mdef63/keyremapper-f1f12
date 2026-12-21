@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use crate::ui_style::{card, section_header};
+use crate::ui_style::{card, muted, section_header};
 
 impl super::GuiApp {
     /// Читает последние 200 строк журнала; файл отсутствует — не ошибка.
@@ -49,12 +49,12 @@ impl super::GuiApp {
                 }
             });
             ui.add_space(2.0);
-            ui.weak(format!("Файл: {}", path.display()));
+            muted(ui, format!("Файл: {}", path.display()));
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(&self.log_text).monospace().size(12.0));
+                    ui.label(egui::RichText::new(&self.log_text).monospace());
                 });
         });
     }
