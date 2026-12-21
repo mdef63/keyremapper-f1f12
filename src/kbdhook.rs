@@ -12,24 +12,22 @@
 //! message loop.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::mpsc;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
-    TranslateMessage, HC_ACTION, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    TranslateMessage, HC_ACTION, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
-use crate::hook::{HookEvent, RawDecision, RawKeyDown};
-
-/// Виртуальные коды клавиш F12 и модификаторов горячей клавиши переключения.
-const VK_F12: u32 = 0x7B;
-const VK_CONTROL: u32 = 0x11;
-const VK_SHIFT: u32 = 0x10;
+use crate::hook::{HookEvent, PressedKeys, RawDecision, RawKeyDown};
+use crate::hotkey::HotkeySpec;
 
 /// Старший бит возврата `GetAsyncKeyState`: клавиша сейчас нажата.
 const KEY_DOWN_BIT: u16 = 0x8000;
@@ -44,9 +42,14 @@ const LLKHF_INJECTED: u32 = 0x10;
 struct HookContext {
     handler: Box<dyn Fn(RawKeyDown) -> RawDecision + Send + Sync>,
     sender: mpsc::Sender<HookEvent>,
-    /// Включён ли перехват. Переключается горячей клавишей Ctrl+Shift+F12
-    /// и значком в трее.
+    /// Включён ли перехват. Переключается горячей клавишей из настроек
+    /// (`settings.toggle_hotkey`) и значком в трее.
     enabled: Arc<AtomicBool>,
+    /// Горячая клавиша переключения: конфигурация читается под блокировкой,
+    /// потому что перезагружается вместе с конфиг-файлом.
+    hotkey: Arc<RwLock<HotkeySpec>>,
+    /// Зажатые клавиши: нажатие уже существующей клавиши — автоповтор.
+    pressed: Mutex<PressedKeys>,
 }
 
 static CONTEXT: AtomicPtr<HookContext> = AtomicPtr::new(std::ptr::null_mut());
@@ -67,34 +70,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return pass();
     }
 
-    // Нас интересуют только нажатия; отпускание клавиши пропускаем как есть.
     let message = wparam.0 as u32;
-    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
-        return pass();
-    }
-
     let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-
-    // Горячая клавиша переключения перехвата: Ctrl+Shift+F12. Проверяем до
-    // остальной логики и подавляем нажатие, чтобы DevTools не открылся.
-    if info.vkCode == VK_F12 && key_is_down(VK_CONTROL) && key_is_down(VK_SHIFT) {
-        let context = CONTEXT.load(Ordering::Acquire);
-        if !context.is_null() {
-            let enabled = &(*context).enabled;
-            let now_enabled = enabled.fetch_xor(true, Ordering::AcqRel);
-            if now_enabled {
-                log::info!("перехват клавиш выключен");
-            } else {
-                log::info!("перехват клавиш включён");
-            }
-        }
-        return LRESULT(1);
-    }
-
-    // Наши собственные нажатия (вставка текста, Backspace при автозамене).
-    if info.flags.0 & LLKHF_INJECTED != 0 {
-        return pass();
-    }
 
     let context = CONTEXT.load(Ordering::Acquire);
     if context.is_null() {
@@ -102,14 +79,75 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     let context = &*context;
 
+    // Отпускание клавиши: убираем из учёта зажатых и всегда пропускаем дальше.
+    if message == WM_KEYUP || message == WM_SYSKEYUP {
+        context
+            .pressed
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .on_up(info.vkCode);
+        return pass();
+    }
+
+    // Нас интересуют только нажатия.
+    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
+        return pass();
+    }
+
+    // Горячая клавиша переключения перехвата (из `settings.toggle_hotkey`).
+    // Проверяем до фильтра внедрённых нажатий и подавляем, чтобы система
+    // не отработала по комбинации сама (например, DevTools).
+    {
+        let spec = context.hotkey.read().unwrap_or_else(|err| err.into_inner());
+        let modifier_vks = spec.modifier_vks();
+        let key_vk = spec.key.vk();
+        drop(spec);
+        let pressed =
+            info.vkCode == key_vk && modifier_vks.iter().all(|vk| key_is_down(*vk));
+        if pressed {
+            // Автоповтор зажатой комбинации: подавляем клавишу, но не
+            // переключаем перехват — иначе удержание «мигает» режимом.
+            // Отпускание обрабатывается выше (WM_KEYUP → on_up).
+            let is_repeat = context
+                .pressed
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .on_down(info.vkCode);
+            if is_repeat {
+                return LRESULT(1);
+            }
+            let now_enabled = context.enabled.fetch_xor(true, Ordering::AcqRel);
+            if now_enabled {
+                log::info!("перехват клавиш выключен");
+            } else {
+                log::info!("перехват клавиш включён");
+            }
+            crate::tray::update_after_toggle();
+            return LRESULT(1);
+        }
+    }
+
+    // Наши собственные нажатия (вставка текста, Backspace при автозамене).
+    if info.flags.0 & LLKHF_INJECTED != 0 {
+        return pass();
+    }
+
     // Перехват выключен: пропускаем все нажатия как есть.
     if !context.enabled.load(Ordering::Acquire) {
         return pass();
     }
 
+    // Автоповтор: клавиша уже была зажата — помечаем нажатие как repeat.
+    let repeat = context
+        .pressed
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .on_down(info.vkCode);
+
     let raw = RawKeyDown {
         vk: info.vkCode,
         scan: info.scanCode,
+        repeat,
     };
     match (context.handler)(raw) {
         RawDecision::Pass => pass(),
@@ -148,23 +186,35 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 /// Устанавливает перехватчик и блокирует поток message loop'ом до выхода.
 ///
 /// `handler` принимает решение по каждому нажатию; `enabled` — общее
-/// состояние перехвата (горячая клавиша Ctrl+Shift+F12 и значок в трее).
+/// состояние перехвата (горячая клавиша переключения и значок в трее);
+/// `hotkey` — разобранная горячая клавиша переключения; `notifications` —
+/// флаг уведомления при переключении; `config_path` — путь к конфигурации
+/// для пункта меню «Открыть папку с конфигурацией».
 pub fn run(
     handler: impl Fn(RawKeyDown) -> RawDecision + Send + Sync + 'static,
     sender: mpsc::Sender<HookEvent>,
     enabled: Arc<AtomicBool>,
+    hotkey: Arc<RwLock<HotkeySpec>>,
+    notifications: Arc<AtomicBool>,
+    config_path: PathBuf,
 ) -> Result<()> {
+    let tray_enabled = Arc::clone(&enabled);
+    let tray_notifications = Arc::clone(&notifications);
+    let tray_config_path = config_path.clone();
+
     let context = Box::new(HookContext {
         handler: Box::new(handler),
         sender,
-        enabled: Arc::clone(&enabled),
+        enabled,
+        hotkey,
+        pressed: Mutex::new(PressedKeys::default()),
     });
     CONTEXT.store(Box::into_raw(context), Ordering::Release);
 
     unsafe {
         // Значок трея обслуживается message loop'ом этого же потока,
         // поэтому создаётся до цикла разбора сообщений.
-        if let Err(err) = crate::tray::install(Arc::clone(&enabled)) {
+        if let Err(err) = crate::tray::install(tray_enabled, tray_notifications, tray_config_path) {
             log::warn!("не удалось создать значок в трее: {err:#}");
         }
 

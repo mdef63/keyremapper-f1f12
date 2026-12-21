@@ -1,6 +1,6 @@
 [package]
 name = "keyremapper"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.74"
 description = "Переназначение клавиш F1-F12: вставка текста, спецсимволов и даты/времени"
@@ -24,7 +24,7 @@ enigo = "0.2"
 arboard = { version = "3", default-features = false }
 sysinfo = "0.30"
 egui = { version = "0.27", optional = true }
-eframe = { version = "0.27", optional = true, default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+eframe = { version = "0.27", optional = true, default-features = false, features = ["glow", "default_fonts", "accesskit", "persistence"] }
 rfd = { version = "0.11", optional = true }
 
 [target.'cfg(windows)'.dependencies]

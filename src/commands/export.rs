@@ -14,6 +14,9 @@ pub fn execute(config: Option<&Path>, profile: Option<&str>, to: &Path) -> Resul
     let cfg = match Config::load_with_outcome(&path)? {
         LoadOutcome::Loaded(cfg) => cfg,
         LoadOutcome::Missing => bail!("конфигурация не найдена: {}", path.display()),
+        LoadOutcome::Invalid { error } => {
+            bail!("конфигурация не прошла проверку: {error}");
+        }
         LoadOutcome::Corrupted { error, backup } => {
             let mut message = format!("конфигурация повреждена: {error}");
             if let Some(backup) = backup {

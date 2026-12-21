@@ -8,6 +8,7 @@ mod datetime;
 #[cfg(feature = "gui")]
 mod gui;
 mod hook;
+mod hotkey;
 #[cfg(windows)]
 mod hotstring;
 #[cfg(windows)]
@@ -23,6 +24,8 @@ mod special_chars;
 mod theme;
 #[cfg(windows)]
 mod tray;
+#[cfg(feature = "gui")]
+mod ui_style;
 
 use clap::Parser;
 
@@ -169,6 +172,14 @@ fn run_gui(config_path: Option<&std::path::Path>, profile: Option<&str>) -> anyh
     let path = commands::resolve_config_path(config_path, profile);
     let config = match config::Config::load_with_outcome(&path)? {
         config::LoadOutcome::Loaded(cfg) => cfg,
+        // Невалидный конфиг не «повреждён»: файл остаётся на месте,
+        // сообщаем причину и завершаемся с ошибкой.
+        config::LoadOutcome::Invalid { error } => {
+            eprintln!("Файл конфигурации не прошёл проверку: {error}");
+            return Err(anyhow::anyhow!(
+                "конфигурация не прошла проверку: {error}"
+            ));
+        }
         _ => {
             eprintln!("Файл конфигурации не найден или повреждён. Создаю новый.");
             config::Config::default()

@@ -152,6 +152,19 @@ mod tests {
     }
 
     #[test]
+    fn filter_with_inner_spaces_matches() {
+        // Пробелы внутри пути — нормальные символы, сравнение не должно их ломать.
+        let filter = TargetProcess {
+            name: None,
+            path: Some("C:\\Program Files\\App\\app.exe".to_string()),
+            title_regex: None,
+        };
+        let mut foreground = foreground();
+        foreground.path = Some("C:\\Program Files\\App\\app.exe".to_string());
+        assert!(filter_matches(&filter, &foreground));
+    }
+
+    #[test]
     fn does_not_match_different_path() {
         let filter = TargetProcess {
             name: None,

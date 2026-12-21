@@ -2,10 +2,14 @@ use anyhow::{Context, Result};
 use enigo::{Direction, Enigo, Keyboard, Key, Settings};
 use std::time::Duration;
 
-/// Одно действие при вставке: текст, нажатие клавиши или пауза.
+/// Одно действие при вставке: текст, нажатие клавиши, сочетание
+/// клавиш с модификаторами или пауза.
 pub enum Action {
     Text(String),
     Key(Key),
+    /// Сочетание: модификаторы зажимаются, клавиша нажимается,
+    /// модификаторы отпускаются в обратном порядке.
+    Hotkey(Vec<Key>, Key),
     Delay(Duration),
 }
 
@@ -113,10 +117,72 @@ impl TextInjector {
             match action {
                 Action::Text(text) => self.insert(text)?,
                 Action::Key(key) => self.press_key(*key)?,
+                Action::Hotkey(modifiers, key) => self.press_hotkey(modifiers, *key)?,
                 Action::Delay(duration) => std::thread::sleep(*duration),
             }
         }
         Ok(())
+    }
+
+    /// Отправляет сочетание клавиш: модификаторы зажимаются по порядку,
+    /// клавиша нажимается, модификаторы отпускаются в обратном порядке.
+    fn press_hotkey(&mut self, modifiers: &[Key], key: Key) -> Result<()> {
+        for modifier in modifiers {
+            self.enigo
+                .key(*modifier, Direction::Press)
+                .with_context(|| format!("не удалось зажать модификатор {modifier:?}"))?;
+        }
+        let result = self.tap(key);
+        for modifier in modifiers.iter().rev() {
+            // Отпускаем модификаторы даже после ошибки: иначе клавиша
+            // осталась бы зажатой в активном окне.
+            let _ = self.enigo.key(*modifier, Direction::Release);
+        }
+        result.with_context(|| format!("не удалось отправить {modifiers:?}+{key:?}"))?;
+        self.sleep_if_needed();
+        Ok(())
+    }
+
+    /// Копирует выделение в активном окне (Ctrl+C) и возвращает текст из
+    /// буфера обмена, восстановив прежнее содержимое буфера.
+    ///
+    /// Ошибка копирования или чтения — `Err`: вызывающий код решает,
+    /// что показывать (пустая строка и запись в журнал).
+    pub fn copy_selection(&mut self) -> Result<String> {
+        let mut clipboard = arboard::Clipboard::new()
+            .context("не удалось получить доступ к буферу обмена")?;
+        let saved: Option<String> = match clipboard.get_text() {
+            Ok(prev) => Some(prev),
+            Err(err) => {
+                log::warn!("не удалось сохранить прежнее содержимое буфера обмена: {err}");
+                None
+            }
+        };
+
+        self.enigo
+            .key(Key::Control, Direction::Press)
+            .context("не удалось зажать Ctrl для копирования")?;
+        self.enigo
+            .key(Key::C, Direction::Click)
+            .context("не удалось отправить Ctrl+C")?;
+        self.enigo
+            .key(Key::Control, Direction::Release)
+            .context("не удалось отпустить Ctrl")?;
+
+        // Пауза, чтобы целевое приложение успело записать выделение в буфер
+        // (спецификация: 80–120 мс).
+        std::thread::sleep(Duration::from_millis(100));
+
+        let text = clipboard
+            .get_text()
+            .context("не удалось прочитать выделенный текст из буфера обмена")?;
+
+        if let Some(prev) = saved {
+            if let Err(err) = clipboard.set_text(prev) {
+                log::warn!("не удалось восстановить прежнее содержимое буфера обмена: {err}");
+            }
+        }
+        Ok(text)
     }
 
     /// Запасной вариант: записать текст в буфер обмена и отправить Ctrl+V.

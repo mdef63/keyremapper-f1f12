@@ -219,6 +219,7 @@ impl HotstringState {
         &mut self,
         settings: &Settings,
         filters: &[TargetProcess],
+        excluded: &[TargetProcess],
         provider: &dyn crate::process_info::ForegroundProvider,
     ) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -232,7 +233,7 @@ impl HotstringState {
         }
 
         let allowed = match provider.foreground() {
-            Ok(info) => window_matches(&info, settings, filters),
+            Ok(info) => window_matches(&info, settings, filters, excluded),
             Err(err) => {
                 log::debug!("автозамена: не удалось определить активное окно: {err:#}");
                 false
@@ -244,8 +245,20 @@ impl HotstringState {
 }
 
 /// Совпадает ли активное окно с фильтром и правилами исключений.
-pub fn window_matches(info: &crate::process_info::ForegroundInfo, settings: &Settings, filters: &[TargetProcess]) -> bool {
+///
+/// Исключения имеют приоритет: если процесс совпал с любым фильтром из
+/// `excluded`, доступ запрещён, даже если он одновременно есть в `filters`.
+pub fn window_matches(
+    info: &crate::process_info::ForegroundInfo,
+    settings: &Settings,
+    filters: &[TargetProcess],
+    excluded: &[TargetProcess],
+) -> bool {
     if settings.exclude_own_process && info.pid == std::process::id() {
+        return false;
+    }
+    // Пустой список исключений не запрещает ничего.
+    if !excluded.is_empty() && crate::matcher::any_matches(excluded, info) {
         return false;
     }
     crate::matcher::any_matches(filters, info)
@@ -472,5 +485,36 @@ mod tests {
         assert!(RESET_KEYS.contains(&VK_RETURN) == false);
         assert!(RESET_KEYS.contains(&VK_SHIFT) == false);
         assert!(KEEP_KEYS.contains(&VK_SHIFT));
+    }
+
+    fn fg(name: &str) -> crate::process_info::ForegroundInfo {
+        crate::process_info::ForegroundInfo {
+            pid: 4242,
+            name: Some(name.to_string()),
+            path: None,
+            title: None,
+        }
+    }
+
+    #[test]
+    fn excluded_processes_win_over_targets() {
+        let settings = Settings::default();
+        let info = fg("notepad.exe");
+        let targets = vec![TargetProcess::new("notepad.exe")];
+
+        // Процесс и в целевых, и в исключённых: доступ запрещён.
+        let excluded = vec![TargetProcess::new("notepad.exe")];
+        assert!(!window_matches(&info, &settings, &targets, &excluded));
+
+        // Исключение — другой процесс: целевой фильтр работает как прежде.
+        let excluded_other = vec![TargetProcess::new("chrome.exe")];
+        assert!(window_matches(&info, &settings, &targets, &excluded_other));
+
+        // Пустой список исключений ничего не запрещает.
+        assert!(window_matches(&info, &settings, &targets, &[]));
+
+        // По имени процесса исключение срабатывает без учёта регистра.
+        let excluded_case = vec![TargetProcess::new("NOTEPAD.EXE")];
+        assert!(!window_matches(&info, &settings, &targets, &excluded_case));
     }
 }

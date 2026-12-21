@@ -35,6 +35,19 @@ impl Session {
                 console::print_line("Файл конфигурации не найден, будет создан новый.");
                 Config::default()
             }
+            LoadOutcome::Invalid { error } => {
+                // Файл не повреждён и не переименовывается — можно исправить вручную.
+                console::print_line(&format!(
+                    "Файл конфигурации не прошёл проверку: {error}"
+                ));
+
+                let create = console::confirm("Создать новый конфигурационный файл?", true)
+                    .unwrap_or(false);
+                if !create {
+                    console::print_line("Начинаем с конфигурации по умолчанию.");
+                }
+                Config::default()
+            }
             LoadOutcome::Corrupted { error, backup } => {
                 console::print_line(&format!("Файл конфигурации повреждён: {error}"));
                 match backup {
@@ -662,6 +675,12 @@ fn reload_config(session: &mut Session) -> Result<()> {
             session.config = Config::default();
             session.dirty = false;
             console::print_line("Файл не найден, загружена конфигурация по умолчанию.");
+        }
+        LoadOutcome::Invalid { error } => {
+            console::print_line(&format!("Файл не прошёл проверку: {error}"));
+            session.config = Config::default();
+            session.dirty = false;
+            console::print_line("Загружена конфигурация по умолчанию.");
         }
         LoadOutcome::Corrupted { error, backup } => {
             console::print_line(&format!("Файл повреждён: {error}"));
